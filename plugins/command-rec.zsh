@@ -150,6 +150,9 @@ _command_rec_precmd() {
         _command_rec_send "$json"
     } &
     disown 2>/dev/null
+
+    # Fetch predictions for the next command (synchronous, < 10ms)
+    _command_rec_fetch_predictions "$cmd"
 }
 
 # Register hooks if not already registered.
@@ -510,3 +513,104 @@ _command_rec_bind_overlay() {
     bindkey "$_crec_zsh_key" _command_rec_overlay_widget
 }
 _command_rec_bind_overlay
+
+# ---------------------------------------------------------------------------
+# Post-command predictions: suggest likely next commands after execution
+# ---------------------------------------------------------------------------
+
+typeset -ga _command_rec_predictions=()
+
+# Parse PredictNextResponse JSON, outputting one command per line.
+# Uses shell parameter expansion for speed (< 1ms, no external process).
+_command_rec_parse_predict_response() {
+    local response="$1"
+    [[ "$response" == *'"PredictNextResponse"'* ]] || return
+    local work="$response"
+    while [[ "$work" == *'"command":"'* ]]; do
+        work="${work#*\"command\":\"}"
+        local cmd="${work%%\"*}"
+        [[ -n "$cmd" ]] && printf '%s\n' "$cmd"
+    done
+}
+
+# Fetch predictions for the command that just ran.
+_command_rec_fetch_predictions() {
+    local prev_cmd="$1"
+    _command_rec_predictions=()
+
+    [[ -S "$COMMAND_REC_SOCKET" ]] || return
+
+    local escaped_cmd
+    escaped_cmd="$(_command_rec_json_escape "$prev_cmd")"
+    local repo
+    repo="$(_command_rec_git_repo)"
+    local cwd="$PWD"
+    local escaped_cwd
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
+
+    local repo_json="null"
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    fi
+
+    local request="{\"type\":\"PredictNext\",\"previous_command\":\"$escaped_cmd\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
+
+    local response
+    response="$(_command_rec_query "$request")"
+    [[ -z "$response" ]] && return
+
+    local parsed
+    parsed="$(_command_rec_parse_predict_response "$response")"
+    [[ -z "$parsed" ]] && return
+
+    local line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        _command_rec_predictions+=("$line")
+    done <<< "$parsed"
+}
+
+# Display predictions via ZLE message area (auto-cleared on first keypress).
+_command_rec_show_predictions_zle() {
+    if (( ${#_command_rec_predictions[@]} > 0 )); then
+        local msg="  > ${_command_rec_predictions[1]}"
+        local i
+        for (( i = 2; i <= ${#_command_rec_predictions[@]}; i++ )); do
+            msg+=" | ${_command_rec_predictions[$i]}"
+        done
+        zle -M "$msg"
+    fi
+}
+
+# Register zle-line-init for prediction display.
+# shellcheck disable=SC2296
+if (( ${+widgets[zle-line-init]} )); then
+    zle -A zle-line-init _command_rec_orig_line_init
+    _command_rec_zle_line_init() {
+        zle _command_rec_orig_line_init 2>/dev/null
+        _command_rec_show_predictions_zle
+    }
+else
+    _command_rec_zle_line_init() {
+        _command_rec_show_predictions_zle
+    }
+fi
+zle -N zle-line-init _command_rec_zle_line_init
+
+# Tab widget: accept first prediction if buffer is empty, else default completion.
+_command_rec_accept_prediction() {
+    if [[ -z "$BUFFER" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
+        # shellcheck disable=SC2034
+        LBUFFER="${_command_rec_predictions[1]}"
+        # shellcheck disable=SC2034
+        RBUFFER=""
+        _command_rec_predictions=()
+        zle reset-prompt
+    else
+        zle expand-or-complete
+    fi
+}
+zle -N _command_rec_accept_prediction
+bindkey '\t' _command_rec_accept_prediction

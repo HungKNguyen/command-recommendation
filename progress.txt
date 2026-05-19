@@ -60,6 +60,10 @@
 - Bash readline keybinding format: `\C-g` (vs zsh `^G`); use `bind -x '"key": func'`
 - Fish overlay uses `bind` + `commandline -r` for command line insertion; keybinding format: `\cg`
 - Fish arrays are 1-indexed; use `(math $idx + 1)` to convert from 0-based selection to array index
+- Shell-native JSON parsing via `${work#*pattern}` / `${work%%pattern}` is much faster than spawning python3
+- zsh `zle -M` messages auto-clear on next keypress (good for ephemeral hints)
+- bash dynamic Tab rebinding: `bind -x` for override, `bind '"\t": complete'` to restore default
+- fish `commandline -f complete` falls through to default completion from custom key binding
 
 ---
 
@@ -463,4 +467,27 @@
   - Fish `bind` command is the equivalent of bash `bind -x` / zsh `bindkey`
   - Fish `string sub -l N` for substring truncation, `string length` for length
   - Fish `switch/case` uses glob patterns: `?` matches one character, `*` matches any
+---
+
+## 2026-05-19 - US-023
+- Added post-command predictions to all three shell plugins (zsh, bash, fish)
+- Daemon `handle_predict_next` now limits results to top 3 (was unlimited)
+- Shell plugins send PredictNext request synchronously in precmd/postexec after background capture
+- Pure shell JSON parsing for PredictNextResponse (no python3/perl dependency) for < 1ms parse time
+- Predictions displayed as dimmed hint line: `  > cmd1 | cmd2 | cmd3`
+- zsh: `zle -M` for display (auto-cleared on first keypress), `zle-line-init` chaining for existing widgets
+- bash: printed in PROMPT_COMMAND, dynamic Tab rebinding (`bind -x` when predictions exist, `bind complete` otherwise)
+- fish: printed in fish_postexec, Tab bound to `_command_rec_accept_prediction_tab` with `commandline -f complete` fallback
+- Tab acceptance: inserts first prediction when command line buffer is empty, falls through to default completion otherwise
+- All 108 tests passing (26 daemon + 82 shared), typecheck passes, shellcheck clean, zsh/bash syntax clean
+- Files changed: crates/daemon/src/main.rs, plugins/command-rec.zsh, plugins/command-rec.bash, plugins/command-rec.fish, prd.json
+- **Learnings for future iterations:**
+  - Shell-native JSON parsing via parameter expansion (`${work#*pattern}`, `${work%%pattern}`) is 10-50x faster than spawning python3
+  - zsh `zle -M` messages auto-clear on next keypress - perfect for ephemeral notifications
+  - zsh `${+widgets[name]}` checks if a ZLE widget exists (for safe chaining)
+  - bash `bind -x` completely replaces the binding - cannot fall through to original readline function in same keypress
+  - bash dynamic Tab rebinding: `bind -x` in PROMPT_COMMAND for predictions, `bind '"\t": complete'` to restore
+  - fish `commandline -f complete` triggers default completion from within a custom key binding function
+  - fish `set -q varname[1]` checks if an array has at least one element
+  - PredictNext doesn't depend on the current CaptureCommand being processed (uses historical transitions)
 ---

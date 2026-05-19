@@ -550,8 +550,9 @@ async fn handle_predict_next(
                 })
                 .collect();
 
-            // Sort by score descending
+            // Sort by score descending and limit to top 3
             recommendations.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            recommendations.truncate(3);
 
             IpcResponse::PredictNextResponse(command_rec_shared::PredictNextResponse {
                 recommendations,

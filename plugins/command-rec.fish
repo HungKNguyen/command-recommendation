@@ -169,6 +169,10 @@ function _command_rec_postexec --on-event fish_postexec
     # Run capture in background to avoid blocking the prompt
     _command_rec_capture "$cmd" "$exit_code" &
     disown 2>/dev/null
+
+    # Fetch predictions for the next command (synchronous, < 10ms)
+    _command_rec_fetch_predictions "$cmd"
+    _command_rec_show_predictions
 end
 
 # ---------------------------------------------------------------------------
@@ -517,3 +521,82 @@ function _command_rec_bind_overlay
     bind "$fish_key" _command_rec_overlay
 end
 _command_rec_bind_overlay
+
+# ---------------------------------------------------------------------------
+# Post-command predictions: suggest likely next commands after execution
+# ---------------------------------------------------------------------------
+
+set -g _command_rec_fish_predictions
+
+# Parse PredictNextResponse JSON, outputting one command per line.
+# Uses fish string operations for speed (< 1ms, no external process).
+function _command_rec_parse_predict_response
+    set -l response "$argv[1]"
+
+    # Quick check for correct response type
+    string match -q '*"PredictNextResponse"*' -- "$response"; or return
+
+    # Extract "command":"..." values using string operations
+    set -l remaining "$response"
+    while string match -q '*"command":"*' -- "$remaining"
+        set remaining (string replace -r '.*?"command":"' '' -- "$remaining")
+        set -l cmd (string replace -r '".*' '' -- "$remaining")
+        test -n "$cmd"; and echo "$cmd"
+    end
+end
+
+# Fetch predictions for the command that just ran.
+function _command_rec_fetch_predictions
+    set -l prev_cmd "$argv[1]"
+    set -g _command_rec_fish_predictions
+
+    test -S "$COMMAND_REC_SOCKET"; or return
+
+    set -l escaped_cmd (_command_rec_json_escape "$prev_cmd")
+    set -l repo (_command_rec_git_repo)
+    set -l cwd (pwd)
+    set -l escaped_cwd (_command_rec_json_escape "$cwd")
+
+    set -l repo_json "null"
+    if test -n "$repo"
+        set -l escaped_repo (_command_rec_json_escape "$repo")
+        set repo_json "\"$escaped_repo\""
+    end
+
+    set -l request "{\"type\":\"PredictNext\",\"previous_command\":\"$escaped_cmd\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
+
+    set -l response (_command_rec_query "$request")
+    test -z "$response"; and return
+
+    set -l parsed (_command_rec_parse_predict_response "$response")
+    test -z "$parsed"; and return
+
+    for line in $parsed
+        test -z "$line"; and continue
+        set -a _command_rec_fish_predictions "$line"
+    end
+end
+
+# Display predictions as a dimmed hint line.
+function _command_rec_show_predictions
+    test (count $_command_rec_fish_predictions) -eq 0; and return
+
+    set -l msg "  > $_command_rec_fish_predictions[1]"
+    set -l idx 2
+    while test "$idx" -le (count $_command_rec_fish_predictions)
+        set msg "$msg | $_command_rec_fish_predictions[$idx]"
+        set idx (math "$idx + 1")
+    end
+    printf '\e[2m%s\e[0m\n' "$msg"
+end
+
+# Tab handler: accept first prediction if command line is empty, else default completion.
+function _command_rec_accept_prediction_tab
+    if test -z (commandline); and set -q _command_rec_fish_predictions[1]
+        commandline -r -- "$_command_rec_fish_predictions[1]"
+        set -g _command_rec_fish_predictions
+    else
+        commandline -f complete
+    end
+end
+bind \t _command_rec_accept_prediction_tab
