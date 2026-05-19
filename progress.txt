@@ -271,7 +271,25 @@
 - 5 new scoring tests + 91 total tests passing, typecheck passes
 - Files changed: crates/shared/src/scoring.rs, crates/shared/src/lib.rs, crates/daemon/src/main.rs, prd.json
 - **Learnings for future iterations:**
-  - Adding a new signal to scoring requires: update ScoringContext struct, add weight constant, add scoring logic in score_single, update all test ScoringContext constructions
+  - Adding a new signal to scoring requires: update ScoringContext struct, add weight/field, add scoring logic in score_single, update all test ScoringContext constructions
+- Configurable scoring weights go in `Config` (config.toml) and are passed through `ScoringContext`; constant weights stay as module-level consts in `scoring.rs`
   - `transitions_to_map()` as a separate helper keeps the scoring module independent of storage types
   - Markov weight of 2.5 is between repo (3.0) and cwd (2.0) - strong enough to influence ranking but not dominate
+---
+
+## 2026-05-19 - US-015
+- Added `embedding_weight` field to `Config` (configurable via config.toml, default 2.0)
+- Added `embedding_weight` field to `ScoringContext` (passed from config through daemon)
+- Scoring engine reads `embedding_similarity` from `raw_scores` (set by MongoDB backend in US-006)
+- Embedding similarity * embedding_weight added as a scoring signal alongside heuristic + Markov
+- When backend is SQLite, `embedding_similarity` is absent from `raw_scores`, so score is always 0.0
+- When `embedding_weight` is 0.0, the signal is effectively disabled (no-op)
+- Threaded `embedding_weight` through: daemon main loop -> `handle_connection` -> `process_request` -> `handle_search_request` -> `ScoringContext`
+- 6 new tests (5 scoring + 1 config), 97 total tests passing (26 daemon + 71 shared), typecheck passes
+- Files changed: crates/shared/src/config.rs, crates/shared/src/scoring.rs, crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - Embedding similarity was already being returned by MongoDB backend (US-006) in `raw_scores`; this story just needed to wire it into scoring
+  - Configurable weights need to flow through the entire call chain: Config -> daemon spawn -> handle_connection -> process_request -> handler -> ScoringContext
+  - Using `raw_scores.get("key").copied().unwrap_or(0.0)` is the clean pattern for optional backend scores
+  - All test `Config` and `ScoringContext` constructions must be updated when adding new fields (no `..Default::default()` used)
 ---

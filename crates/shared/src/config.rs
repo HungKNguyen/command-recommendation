@@ -45,6 +45,9 @@ pub struct Config {
 
     #[serde(default = "default_keybinding")]
     pub keybinding: String,
+
+    #[serde(default = "default_embedding_weight")]
+    pub embedding_weight: f64,
 }
 
 fn default_backend() -> BackendChoice {
@@ -69,6 +72,10 @@ fn default_keybinding() -> String {
     "ctrl-g".to_string()
 }
 
+fn default_embedding_weight() -> f64 {
+    2.0
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -77,6 +84,7 @@ impl Default for Config {
             mongodb_connection_string: None,
             socket_path: default_socket_path(),
             keybinding: default_keybinding(),
+            embedding_weight: default_embedding_weight(),
         }
     }
 }
@@ -128,6 +136,7 @@ mod tests {
         assert!(config.socket_path.ends_with("daemon.sock"));
         assert_eq!(config.keybinding, "ctrl-g");
         assert!(config.mongodb_connection_string.is_none());
+        assert!((config.embedding_weight - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -176,6 +185,23 @@ mongodb_connection_string = "mongodb+srv://user:pass@cluster.example.com/db"
             config.mongodb_connection_string.as_deref(),
             Some("mongodb+srv://user:pass@cluster.example.com/db")
         );
+    }
+
+    #[test]
+    fn test_parse_toml_embedding_weight() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+backend = "mongodb"
+mongodb_connection_string = "mongodb+srv://user:pass@cluster.example.com/db"
+embedding_weight = 3.5
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+        assert!((config.embedding_weight - 3.5).abs() < f64::EPSILON);
     }
 
     #[test]

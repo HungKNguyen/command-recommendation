@@ -289,8 +289,9 @@ async fn async_daemon(config: Config) {
                         let store = store.clone();
                         let backend_name = backend_name.clone();
                         let session_tracker = session_tracker.clone();
+                        let embedding_weight = config.embedding_weight;
                         tokio::spawn(async move {
-                            handle_connection(stream, store, &backend_name, session_tracker).await;
+                            handle_connection(stream, store, &backend_name, session_tracker, embedding_weight).await;
                         });
                     }
                     Err(e) => {
@@ -329,6 +330,7 @@ async fn handle_connection(
     store: Arc<Box<dyn command_rec_shared::HistoryStore>>,
     backend_name: &str,
     session_tracker: SessionTracker,
+    embedding_weight: f64,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
@@ -346,7 +348,7 @@ async fn handle_connection(
 
                 let response = match serde_json::from_str::<IpcRequest>(trimmed) {
                     Ok(request) => {
-                        process_request(request, &store, backend_name, &session_tracker).await
+                        process_request(request, &store, backend_name, &session_tracker, embedding_weight).await
                     }
                     Err(e) => IpcResponse::Error {
                         message: format!("malformed request: {e}"),
@@ -379,6 +381,7 @@ async fn process_request(
     store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
     backend_name: &str,
     session_tracker: &SessionTracker,
+    embedding_weight: f64,
 ) -> IpcResponse {
     match request {
         IpcRequest::Status(_) => {
@@ -392,7 +395,7 @@ async fn process_request(
         IpcRequest::CaptureCommand(capture) => {
             handle_capture_command(capture, store, session_tracker).await
         }
-        IpcRequest::SearchRequest(req) => handle_search_request(req, store).await,
+        IpcRequest::SearchRequest(req) => handle_search_request(req, store, embedding_weight).await,
         IpcRequest::PredictNext(req) => handle_predict_next(req, store).await,
     }
 }
@@ -451,6 +454,7 @@ async fn handle_capture_command(
 async fn handle_search_request(
     req: command_rec_shared::SearchRequest,
     store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    embedding_weight: f64,
 ) -> IpcResponse {
     let query_text = req.query.clone();
     let current_repo = req.repo.clone();
@@ -487,6 +491,7 @@ async fn handle_search_request(
                 query: query_text,
                 now: chrono::Utc::now(),
                 markov_transitions,
+                embedding_weight,
             };
             let recommendations = score_candidates(candidates, &context);
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
@@ -585,6 +590,7 @@ mod tests {
             mongodb_connection_string: None,
             socket_path,
             keybinding: "ctrl-g".to_string(),
+            embedding_weight: 0.0,
         }
     }
 
@@ -653,7 +659,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker(), 0.0).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -698,7 +704,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker(), 0.0).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -738,7 +744,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker(), 0.0).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -814,7 +820,7 @@ mod tests {
         let tracker_clone = session_tracker.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite", tracker_clone).await;
+            handle_connection(stream, store_clone, "sqlite", tracker_clone, 0.0).await;
             // Keep dir alive until connection handler finishes
             drop(dir);
         });

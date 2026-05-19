@@ -18,6 +18,8 @@ pub struct ScoringContext {
     /// Markov transition data from the previous command (if any).
     /// Maps to_command -> transition count.
     pub markov_transitions: HashMap<String, u64>,
+    /// Weight for embedding similarity signal (configurable, 0.0 when SQLite backend).
+    pub embedding_weight: f64,
 }
 
 // Scoring weights
@@ -133,6 +135,17 @@ fn score_single(
     };
     breakdown.insert("markov".to_string(), markov_score * MARKOV_WEIGHT);
 
+    // 7. Embedding similarity: use raw backend score if available (MongoDB Atlas)
+    let embedding_score = candidate
+        .raw_scores
+        .get("embedding_similarity")
+        .copied()
+        .unwrap_or(0.0);
+    breakdown.insert(
+        "embedding_similarity".to_string(),
+        embedding_score * context.embedding_weight,
+    );
+
     // Include raw backend scores in breakdown
     for (key, value) in &candidate.raw_scores {
         breakdown.insert(format!("raw_{key}"), *value);
@@ -219,6 +232,7 @@ mod tests {
             query: "cargo".to_string(),
             now: Utc::now(),
             markov_transitions: HashMap::new(),
+            embedding_weight: 0.0,
         }
     }
 
@@ -362,6 +376,7 @@ mod tests {
             query: "ls".to_string(),
             now: Utc::now(),
             markov_transitions: HashMap::new(),
+            embedding_weight: 0.0,
         };
         let candidates = vec![make_candidate("ls -la", "/home/user", None, 0, 1.0)];
 
@@ -473,5 +488,109 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["git commit"], 15);
         assert_eq!(map["git status"], 5);
+    }
+
+    fn make_candidate_with_embedding(
+        cmd: &str,
+        cwd: &str,
+        repo: Option<&str>,
+        hours_ago: i64,
+        embedding_similarity: f64,
+    ) -> CommandCandidate {
+        let now = Utc::now();
+        CommandCandidate {
+            command: Command {
+                command: cmd.to_string(),
+                cwd: cwd.to_string(),
+                repo: repo.map(|s| s.to_string()),
+                timestamp: now - Duration::hours(hours_ago),
+                exit_code: 0,
+                session_id: "test".to_string(),
+            },
+            raw_scores: HashMap::from([("embedding_similarity".to_string(), embedding_similarity)]),
+        }
+    }
+
+    #[test]
+    fn test_embedding_similarity_with_weight() {
+        let mut ctx = default_context();
+        ctx.embedding_weight = 2.0;
+
+        let candidates = vec![
+            make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.9),
+            make_candidate_with_embedding("cargo test", "/my-repo/src", Some("/my-repo"), 1, 0.3),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        let build = results.iter().find(|r| r.command == "cargo build").unwrap();
+        let test = results.iter().find(|r| r.command == "cargo test").unwrap();
+        // Higher embedding similarity should get higher embedding score
+        assert!(build.score_breakdown["embedding_similarity"] > test.score_breakdown["embedding_similarity"]);
+        assert!((build.score_breakdown["embedding_similarity"] - 0.9 * 2.0).abs() < 0.001);
+        assert!((test.score_breakdown["embedding_similarity"] - 0.3 * 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_embedding_similarity_zero_weight_sqlite() {
+        // SQLite backend: embedding_weight = 0.0
+        let ctx = default_context(); // embedding_weight is 0.0
+
+        let candidates = vec![
+            make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.95),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        // With zero weight, embedding score should be 0.0
+        assert_eq!(results[0].score_breakdown["embedding_similarity"], 0.0);
+    }
+
+    #[test]
+    fn test_embedding_similarity_missing_from_raw_scores() {
+        // When backend doesn't provide embedding_similarity (e.g., SQLite), it defaults to 0
+        let mut ctx = default_context();
+        ctx.embedding_weight = 2.0;
+
+        let candidates = vec![make_candidate(
+            "cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0,
+        )];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results[0].score_breakdown["embedding_similarity"], 0.0);
+    }
+
+    #[test]
+    fn test_embedding_similarity_contributes_to_total() {
+        let mut ctx = default_context();
+        ctx.embedding_weight = 2.0;
+
+        // Two identical candidates, one with embedding similarity, one without
+        let candidates = vec![
+            make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.8),
+        ];
+
+        let results_with = score_candidates(candidates, &ctx);
+
+        ctx.embedding_weight = 0.0;
+        let candidates = vec![
+            make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.8),
+        ];
+        let results_without = score_candidates(candidates, &ctx);
+
+        // With embedding weight, total score should be higher
+        assert!(results_with[0].score > results_without[0].score);
+        assert!((results_with[0].score - results_without[0].score - 0.8 * 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_embedding_raw_score_preserved() {
+        let mut ctx = default_context();
+        ctx.embedding_weight = 2.0;
+
+        let candidates = vec![
+            make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.75),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results[0].score_breakdown["raw_embedding_similarity"], 0.75);
     }
 }
