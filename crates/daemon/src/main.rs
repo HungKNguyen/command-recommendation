@@ -4,7 +4,7 @@ use std::process;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates, validate_session_id};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -402,6 +402,14 @@ async fn handle_capture_command(
     store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
     session_tracker: &SessionTracker,
 ) -> IpcResponse {
+    // Validate session ID
+    if let Err(e) = validate_session_id(&capture.session_id) {
+        tracing::warn!("Invalid session ID in CaptureCommand: {e}");
+        return IpcResponse::Error {
+            message: format!("invalid session_id: {e}"),
+        };
+    }
+
     // Convert IPC CaptureCommand to storage Command
     let command = Command {
         command: capture.command.clone(),
@@ -544,6 +552,7 @@ mod tests {
     use super::*;
     use command_rec_shared::{
         CaptureCommand, IpcRequest, IpcResponse, PredictNext, SearchRequest, Status,
+        generate_session_id,
     };
     use chrono::Utc;
     use std::io::Write as _;
@@ -1079,6 +1088,94 @@ mod tests {
             }
             other => panic!("expected PredictNextResponse, got {:?}", other),
         }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_rejects_empty_session_id() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        let req = IpcRequest::CaptureCommand(CaptureCommand {
+            command: "ls".to_string(),
+            cwd: "/home/user".to_string(),
+            repo: None,
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: "".to_string(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("session_id"), "error should mention session_id: {message}");
+            }
+            _ => panic!("expected Error response for empty session_id"),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_session_id_uuid_generation() {
+        // Verify that generate_session_id produces valid UUIDs accepted by the daemon
+        let session_id = generate_session_id();
+        assert!(!session_id.is_empty());
+
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        let req = IpcRequest::CaptureCommand(CaptureCommand {
+            command: "echo hello".to_string(),
+            cwd: "/home/user".to_string(),
+            repo: None,
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: session_id.clone(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+        assert!(matches!(resp, IpcResponse::Ack));
+
+        let history = store.get_session_history(&session_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].command, "echo hello");
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_no_cross_session_transitions() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Session A ends with "git commit"
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git add .", "sess-a", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git commit", "sess-a", Some("/repo"))).await;
+
+        // Session B starts with "cargo build" - should NOT create a transition from "git commit"
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-b", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-b", Some("/repo"))).await;
+
+        // Verify: "git commit" should have NO transitions (it was the last cmd in sess-a)
+        let t = store.get_transitions("/repo", "git commit").await.unwrap();
+        assert!(t.is_empty(), "should have no transitions from git commit (end of session A)");
+
+        // Verify: "cargo build" -> "cargo test" transition exists (within sess-b)
+        let t2 = store.get_transitions("/repo", "cargo build").await.unwrap();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].to_command, "cargo test");
+
+        // Verify session histories are independent
+        let hist_a = store.get_session_history("sess-a").await.unwrap();
+        assert_eq!(hist_a.len(), 2);
+        assert_eq!(hist_a[0].command, "git add .");
+        assert_eq!(hist_a[1].command, "git commit");
+
+        let hist_b = store.get_session_history("sess-b").await.unwrap();
+        assert_eq!(hist_b.len(), 2);
+        assert_eq!(hist_b[0].command, "cargo build");
+        assert_eq!(hist_b[1].command, "cargo test");
 
         writer.shutdown().await.unwrap();
         handle.await.unwrap();

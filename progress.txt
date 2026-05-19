@@ -38,6 +38,8 @@
 - Test helper pattern in daemon: `setup_capture_test()` + `send_and_recv()` + `make_capture()` for IPC endpoint tests
 - `CommandCandidate` is the intermediate type between backend search and scoring: carries full `Command` + `raw_scores` HashMap
 - `score_candidates()` in `scoring.rs` converts `Vec<CommandCandidate>` + `ScoringContext` → `Vec<Recommendation>`
+- Session module in `crates/shared/src/session.rs`: `generate_session_id()` for UUID v4, `validate_session_id()` for validation
+- Shell plugins must call `generate_session_id()` once on startup and include the ID in every CaptureCommand
 - Scoring weights: repo=3.0, cwd=2.0, recency=1.5, frequency=1.0, fuzzy_match=1.5
 - `HistoryStore::search_commands` returns `Vec<CommandCandidate>` (not `Vec<Recommendation>`)
 
@@ -223,4 +225,19 @@
   - `"".contains("")` returns true in Rust - always guard fuzzy match with empty check
   - Scoring weights are constants at module level for easy tuning later
   - `CommandCandidate` as intermediate type cleanly separates backend search from ranking
+---
+
+## 2026-05-19 - US-012
+- Created `session` module in shared crate with `generate_session_id()` (UUID v4) and `validate_session_id()`
+- Added session_id validation in daemon's `handle_capture_command` - rejects empty session IDs with error response
+- Re-exported `generate_session_id`, `validate_session_id`, `SessionError` from lib.rs
+- Most session infrastructure already existed: SessionTracker (US-009), CaptureCommand session_id field (US-007), get_session_history (US-003)
+- Added 3 new daemon tests: empty session_id rejection, UUID generation integration, cross-session transition isolation
+- Added 4 new shared tests: UUID v4 format validation, uniqueness, validation success/failure
+- 81 tests passing (24 daemon + 57 shared), typecheck passes
+- Files changed: crates/shared/src/session.rs (new), crates/shared/src/lib.rs, crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - `uuid` crate already in workspace dependencies - no Cargo.toml changes needed
+  - Session tracking was mostly implemented across US-007/008/009; US-012 formalizes the UUID utility and validation
+  - `generate_session_id()` is the function shell plugins should call on startup
 ---
