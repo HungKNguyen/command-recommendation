@@ -47,9 +47,18 @@ impl SqliteStore {
         Ok(store)
     }
 
-    /// Open an in-memory database (useful for tests).
-    #[cfg(test)]
+    /// Open an in-memory database (useful for tests and benchmarks).
     pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::open_in_memory_with_embedder(None)
+    }
+
+    /// Open an in-memory database with an optional embedder.
+    pub fn open_in_memory_with_embedder(
+        embedder: Option<Arc<dyn crate::embedder::Embedder>>,
+    ) -> Result<Self, StorageError> {
+        #[cfg(not(feature = "neural-embeddings"))]
+        let _ = embedder;
+
         #[cfg(feature = "neural-embeddings")]
         Self::register_vec_extension();
 
@@ -59,7 +68,7 @@ impl SqliteStore {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             #[cfg(feature = "neural-embeddings")]
-            embedder: None,
+            embedder,
         };
         store.run_migrations()?;
         Ok(store)

@@ -11,7 +11,7 @@ Shell Plugin (zsh/bash/fish)
     ↕ UNIX socket (JSON)
 Recommendation Daemon (Rust)
     ↕
-SQLite (local) or MongoDB (local or Atlas)
+SQLite or MongoDB
 ```
 
 Every command you run is captured with metadata (cwd, git repo, exit code, session). The daemon scores recommendations using configurable weighted signals (see `[scoring]` in config):
@@ -53,6 +53,8 @@ source /path/to/command-recommendation/plugins/command-rec.bash
 ```fish
 source /path/to/command-recommendation/plugins/command-rec.fish
 ```
+
+The plugins need one of these for UNIX socket communication: `socat` (recommended), `zsh/net/socket` (zsh only), `perl`, or `python3`. For the search overlay, `python3` is preferred (with `perl` as fallback).
 
 ### 3. Start the daemon
 
@@ -106,7 +108,6 @@ backend = "sqlite"
 sqlite_db_path = "~/.config/command-rec/history.db"
 
 # MongoDB connection string (required if backend = "mongodb")
-# Works with local MongoDB, local Atlas deployments, or Atlas cloud
 # mongodb_connection_string = "mongodb://localhost:27017"
 
 # MongoDB database name (default: "command_rec")
@@ -164,47 +165,31 @@ Zero-setup, fully offline. Stores everything in a single file. Supports:
 Everything SQLite offers, with MongoDB as the storage engine. Supports:
 - Text search via MongoDB text indexes
 - All the same heuristic scoring signals
-- `$vectorSearch` for semantic similarity (with `neural-embeddings` feature)
+- `$vectorSearch` for semantic similarity (with `neural-embeddings` feature, requires MongoDB 8.2+)
 
-MongoDB can run locally or on Atlas:
-
-**Local MongoDB** (simplest):
 ```bash
-# Install and start MongoDB Community Edition 7.0+
+# Install and start MongoDB
 brew install mongodb-community
 brew services start mongodb-community
 ```
 
-**Local Atlas deployment** (includes vector search support):
+When using MongoDB with `neural-embeddings`, create a vector search index on the `embedding` field:
+
 ```bash
-brew install mongodb-atlas
-atlas deployments setup --type local
-```
-
-**Atlas cloud**: Use your Atlas connection string in `config.toml`.
-
-When using MongoDB with `neural-embeddings`, create a vector search index:
-```bash
-# For local Atlas deployments:
-atlas deployments search indexes create --deployment <name> \
-  --db command_rec --collection commands \
-  --file vector-index.json
-```
-
-Where `vector-index.json` contains:
-```json
-{
-  "name": "embedding_index",
-  "type": "vectorSearch",
-  "definition": {
-    "fields": [{
-      "type": "vector",
-      "path": "embedding",
-      "numDimensions": 384,
-      "similarity": "cosine"
-    }]
-  }
-}
+mongosh command_rec --eval '
+  db.commands.createSearchIndex({
+    name: "embedding_index",
+    type: "vectorSearch",
+    definition: {
+      fields: [{
+        type: "vector",
+        path: "embedding",
+        numDimensions: 384,
+        similarity: "cosine"
+      }]
+    }
+  })
+'
 ```
 
 ## Neural Embeddings Feature
@@ -241,43 +226,9 @@ After each command, the system predicts likely next commands based on Markov cha
 
 As you type, ghost text appears showing the top suggestion matching your prefix. Press Tab or Right arrow to accept, or keep typing to refine. The debounce interval (`debounce_ms`) controls how frequently the daemon is queried.
 
-## Dependencies
+## Development
 
-The shell plugins use one of these for UNIX socket communication (checked in order):
-- `socat` (recommended, most reliable)
-- `zsh/net/socket` module (zsh only, built-in)
-- `perl` with `IO::Socket::UNIX`
-- `python3` with `socket` module
-
-For the search overlay's JSON parsing:
-- `python3` (preferred, includes relative timestamps)
-- `perl` with `JSON::PP` (fallback)
-
-## Architecture
-
-```
-command-recommendation/
-├── crates/
-│   ├── shared/          # Core library
-│   │   └── src/
-│   │       ├── config.rs       # TOML config parsing
-│   │       ├── types.rs        # Command, SearchQuery, Recommendation
-│   │       ├── storage.rs      # HistoryStore trait
-│   │       ├── sqlite_store.rs # SQLite backend (FTS5 + USearch HNSW)
-│   │       ├── mongodb_store.rs# MongoDB backend ($text + $vectorSearch)
-│   │       ├── scoring.rs      # Heuristic + Markov + embedding scoring
-│   │       ├── ipc.rs          # IPC message types (JSON protocol)
-│   │       ├── session.rs      # Session ID generation
-│   │       ├── import.rs       # Shell history import (zsh/bash/fish)
-│   │       └── embedder.rs     # Embedder trait + SentenceEmbedder (candle)
-│   └── daemon/          # CLI + daemon binary
-│       └── src/main.rs  # start/stop/status/import + socket server
-├── plugins/
-│   ├── command-rec.zsh  # zsh plugin
-│   ├── command-rec.bash # bash plugin
-│   └── command-rec.fish # fish plugin
-└── Cargo.toml           # Workspace config
-```
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for building from source, running tests, benchmarks, and project structure.
 
 ## License
 

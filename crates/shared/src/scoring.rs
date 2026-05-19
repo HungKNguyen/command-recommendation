@@ -7,6 +7,7 @@ use crate::storage::Transition;
 use crate::types::{CommandCandidate, Recommendation};
 
 /// Context for the current search session, used by the scoring engine.
+#[derive(Clone)]
 pub struct ScoringContext {
     /// The current git repository root, if any.
     pub current_repo: Option<String>,
@@ -159,7 +160,7 @@ fn score_single(
 
 /// Compute a fuzzy match score between query and command text.
 /// Returns a value between 0.0 and 1.0.
-fn fuzzy_match_score(query: &str, command: &str) -> f64 {
+pub fn fuzzy_match_score(query: &str, command: &str) -> f64 {
     let query_lower = query.to_lowercase();
     let cmd_lower = command.to_lowercase();
 

@@ -13,7 +13,7 @@ use crate::storage::{HistoryStore, StorageError, Transition};
 use crate::types::{Command, CommandCandidate, SearchQuery};
 
 /// MongoDB-backed implementation of the HistoryStore trait.
-/// Supports local MongoDB (with or without vector search) and Atlas.
+/// Supports local MongoDB 8.2+ (with `$vectorSearch`) or earlier versions (text search only).
 pub struct MongoDbStore {
     commands: Collection<Document>,
     transitions: Collection<Document>,
@@ -159,9 +159,9 @@ fn doc_to_command(doc: &Document) -> Result<Command, StorageError> {
 }
 
 impl MongoDbStore {
-    /// Search using Atlas Vector Search on the embedding field.
+    /// Search using `$vectorSearch` on the embedding field.
     ///
-    /// Requires a pre-configured Atlas Vector Search index named "embedding_index"
+    /// Requires MongoDB 8.2+ and a vector search index named "embedding_index"
     /// on the `embedding` field of the commands collection.
     async fn vector_search(
         &self,
