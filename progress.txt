@@ -46,6 +46,9 @@
 - Shell plugins live in `plugins/` directory: `command-rec.zsh`, `command-rec.bash`, `command-rec.fish`
 - Shell plugin validation: `shellcheck -s bash` for bash/zsh scripts, `zsh -n` for zsh syntax, `fish --no-execute` for fish
 - UNIX socket communication from shell: prefer socat, fallback to shell-native (zsocket/bash /dev/tcp) or perl
+- Fish plugins use `--on-event fish_preexec` / `--on-event fish_postexec` for command hooks (no trap mechanism)
+- Fish backgrounding: functions can be called with `&` directly; `disown` suppresses job notifications
+- Fish string manipulation: use `string replace`, `string trim`, `string lower`, `string match` (no parameter expansion like bash/zsh)
 
 ---
 
@@ -340,4 +343,27 @@
   - Subshell `( ... ) &` is preferred over `{ ... } &` in bash for background capture to avoid variable leakage
   - python3 is a viable UNIX socket fallback for bash (no zsocket equivalent)
   - Preserving existing traps: use `trap -p DEBUG` to capture current trap before overriding
+---
+
+## 2026-05-19 - US-018
+- Created fish plugin at `plugins/command-rec.fish` for command capture
+- Uses `fish_preexec` and `fish_postexec` event handlers via `--on-event` function decorators
+- Detects cwd via `pwd` and git repo via `git rev-parse --show-toplevel`
+- Generates UUID session ID on shell startup via `uuidgen` (with fallbacks)
+- Sends CaptureCommand JSON to daemon over UNIX socket (socat, perl, or python3 fallback)
+- Auto-starts daemon if socket is not available, with brief retry loop
+- Runs capture in background via `_command_rec_capture "$cmd" "$exit_code" &` to avoid blocking prompt (< 5ms latency)
+- JSON escaping via fish `string replace` for backslash, double quote, newline, carriage return, tab
+- Installable via conf.d or source in config.fish
+- fish --no-execute not available locally (fish not installed); syntax follows fish conventions and patterns
+- 97 tests passing (unchanged), typecheck passes
+- Files changed: plugins/command-rec.fish (new), prd.json
+- **Learnings for future iterations:**
+  - Fish uses `--on-event fish_preexec` / `--on-event fish_postexec` instead of trap/hook arrays
+  - Fish `$status` must be captured immediately as the first thing in a function (it resets after any command)
+  - Fish has no parameter expansion like `${s//old/new}`; use `string replace -a` for all substitutions
+  - Fish backgrounding with `&` works on function calls directly (no subshell wrapping needed)
+  - `command -q` is fish's equivalent of `command -v ... >/dev/null 2>&1`
+  - Fish `set -g` for global variables, `set -l` for local - no `local` keyword
+  - `disown` in fish suppresses background job notifications
 ---

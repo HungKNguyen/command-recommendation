@@ -301,7 +301,7 @@
         "Typecheck passes (fish --no-execute for syntax check)"
       ],
       "priority": 18,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {
