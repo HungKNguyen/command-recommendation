@@ -1,11 +1,16 @@
 pub mod config;
 pub mod embedder;
+pub mod ipc;
 pub mod mongodb_store;
 pub mod sqlite_store;
 pub mod storage;
 pub mod types;
 
 pub use config::{BackendChoice, Config, ConfigError};
+pub use ipc::{
+    CaptureCommand, IpcRequest, IpcResponse, PredictNext, PredictNextResponse, SearchRequest,
+    SearchResponse, Status, StatusResponse,
+};
 pub use mongodb_store::MongoDbStore;
 pub use sqlite_store::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};

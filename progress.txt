@@ -26,6 +26,8 @@
 - MongoDB `$vectorSearch` requires a pre-configured Atlas Vector Search index named "embedding_index"
 - Vector search fallback: if `$vectorSearch` fails (index not configured), falls back to `$text` search with a warning log
 - Embedding vectors are L2-normalized (unit vectors) for cosine similarity via dot product
+- IPC protocol in `crates/shared/src/ipc.rs`: uses `#[serde(tag = "type")]` for tagged JSON enums
+- IPC messages use newline-delimited JSON (one JSON object per line)
 
 ---
 
@@ -122,4 +124,21 @@
   - `$vectorSearch` must be the first stage in a MongoDB aggregation pipeline
   - Atlas Vector Search index must be pre-configured out-of-band; cannot be created via the MongoDB driver
   - `Bson::Double` wrapping needed for embedding vector elements in BSON documents
+---
+
+## 2026-05-19 - US-007
+- Defined IPC protocol with all message types: CaptureCommand, SearchRequest, SearchResponse, PredictNext, PredictNextResponse, Status, StatusResponse
+- CaptureCommand includes: command, cwd, repo, timestamp, exit_code, session_id
+- SearchRequest includes: query, repo, cwd, previous_command, limit
+- SearchResponse includes: list of Recommendation (command, score, score_breakdown)
+- PredictNext includes: previous_command, repo, cwd, session_id
+- IpcRequest/IpcResponse enums with `#[serde(tag = "type")]` for tagged JSON serialization
+- IpcResponse includes Ack and Error variants for request acknowledgment and error handling
+- Messages serialized as JSON with newline delimiter
+- 10 new tests (41 total), typecheck passes
+- Files changed: crates/shared/src/ipc.rs (new), crates/shared/src/lib.rs, prd.json
+- **Learnings for future iterations:**
+  - `#[serde(tag = "type")]` produces clean tagged JSON: `{"type":"CaptureCommand","command":"..."}`
+  - Newline-delimited JSON is simple and effective for streaming IPC over sockets
+  - IpcRequest/IpcResponse enums make message dispatch straightforward with match
 ---
