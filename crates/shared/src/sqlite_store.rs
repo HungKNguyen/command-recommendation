@@ -75,6 +75,25 @@ impl SqliteStore {
                 count INTEGER NOT NULL DEFAULT 1,
                 UNIQUE(repo, from_command, to_command)
             );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS commands_fts USING fts5(
+                command,
+                content='commands',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS commands_ai AFTER INSERT ON commands BEGIN
+                INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS commands_ad AFTER DELETE ON commands BEGIN
+                INSERT INTO commands_fts(commands_fts, rowid, command) VALUES ('delete', old.id, old.command);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS commands_au AFTER UPDATE ON commands BEGIN
+                INSERT INTO commands_fts(commands_fts, rowid, command) VALUES ('delete', old.id, old.command);
+                INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+            END;
             ",
         )
         .map_err(|e| StorageError::Database(format!("migration failed: {e}")))?;
@@ -119,27 +138,38 @@ impl HistoryStore for SqliteStore {
             StorageError::Database(format!("lock poisoned: {e}"))
         })?;
 
-        // Basic LIKE search for now; FTS5 will be added in US-004.
+        // Use FTS5 for full-text search, joining back to commands for filters.
+        // Tokenize the query: wrap each word with * for prefix matching.
+        let fts_query = query
+            .query
+            .split_whitespace()
+            .map(|word| format!("\"{}\"*", word.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
         let mut sql = String::from(
-            "SELECT command FROM commands WHERE command LIKE ?1",
+            "SELECT c.command, f.rank
+             FROM commands_fts f
+             JOIN commands c ON c.id = f.rowid
+             WHERE commands_fts MATCH ?1",
         );
-        let like_pattern = format!("%{}%", query.query);
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(like_pattern)];
+        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
+            vec![Box::new(fts_query)];
         let mut param_idx = 2;
 
         if let Some(ref repo) = query.repo_filter {
-            sql.push_str(&format!(" AND repo = ?{param_idx}"));
+            sql.push_str(&format!(" AND c.repo = ?{param_idx}"));
             param_values.push(Box::new(repo.clone()));
             param_idx += 1;
         }
         if let Some(ref cwd) = query.cwd_filter {
-            sql.push_str(&format!(" AND cwd = ?{param_idx}"));
+            sql.push_str(&format!(" AND c.cwd = ?{param_idx}"));
             param_values.push(Box::new(cwd.clone()));
             param_idx += 1;
         }
         let _ = param_idx;
 
-        sql.push_str(" ORDER BY timestamp DESC");
+        sql.push_str(" ORDER BY f.rank");
         sql.push_str(&format!(" LIMIT {}", query.limit));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -149,17 +179,20 @@ impl HistoryStore for SqliteStore {
         let rows = stmt
             .query_map(params_refs.as_slice(), |row| {
                 let cmd: String = row.get(0)?;
-                Ok(cmd)
+                let rank: f64 = row.get(1)?;
+                Ok((cmd, rank))
             })
             .map_err(map_db_err)?;
 
         let mut results = Vec::new();
         for row in rows {
-            let cmd = row.map_err(map_db_err)?;
+            let (cmd, rank) = row.map_err(map_db_err)?;
+            let mut score_breakdown = std::collections::HashMap::new();
+            score_breakdown.insert("fts5_rank".to_string(), -rank);
             results.push(Recommendation {
                 command: cmd,
-                score: 0.0,
-                score_breakdown: std::collections::HashMap::new(),
+                score: -rank, // FTS5 rank is negative (lower = better), invert for score
+                score_breakdown,
             });
         }
 
@@ -415,5 +448,164 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let transitions = store.get_transitions("/repo", "cmd").await.unwrap();
         assert!(transitions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fts5_search_returns_ranked_results() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("cargo build --release", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("cargo test --all", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("git status", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.command.contains("cargo")));
+        // FTS5 rank scores should be positive (we invert)
+        assert!(results.iter().all(|r| r.score > 0.0));
+        assert!(results.iter().all(|r| r.score_breakdown.contains_key("fts5_rank")));
+    }
+
+    #[tokio::test]
+    async fn test_fts5_search_with_repo_filter() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("cargo build", "/a", Some("/repo-a"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("cargo test", "/b", Some("/repo-b"), "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: Some("/repo-a".to_string()),
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].command, "cargo build");
+    }
+
+    #[tokio::test]
+    async fn test_fts5_search_with_cwd_filter() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("npm install", "/home/user/web", Some("/web"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("npm test", "/home/user/api", Some("/api"), "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "npm".to_string(),
+            repo_filter: None,
+            cwd_filter: Some("/home/user/web".to_string()),
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].command, "npm install");
+    }
+
+    #[tokio::test]
+    async fn test_fts5_prefix_matching() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("docker compose up", "/project", None, "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("docker build .", "/project", None, "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "dock".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_fts5_no_results() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("cargo build", "/project", None, "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "python".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fts5_respects_limit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        for i in 0..20 {
+            store
+                .save_command(&make_command(
+                    &format!("cargo test-{i}"),
+                    "/project",
+                    None,
+                    "s1",
+                ))
+                .await
+                .unwrap();
+        }
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 5,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 5);
     }
 }
