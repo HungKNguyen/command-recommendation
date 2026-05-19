@@ -1,0 +1,14 @@
+[package]
+name = "command-rec"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "command-rec"
+path = "src/main.rs"
+
+[dependencies]
+command-rec-shared = { path = "../shared" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
