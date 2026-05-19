@@ -4,7 +4,7 @@ use std::process;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates, transitions_to_map, validate_session_id};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, ImportResult, Recommendation, ScoringContext, SearchQuery, ShellType, score_candidates, transitions_to_map, validate_session_id};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -21,6 +21,14 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ShellArg {
+    Zsh,
+    Bash,
+    Fish,
+    Auto,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the daemon in the background
@@ -29,6 +37,12 @@ enum Commands {
     Stop,
     /// Show daemon status
     Status,
+    /// Import existing shell history
+    Import {
+        /// Shell type to import from (default: auto-detect)
+        #[arg(long, default_value = "auto")]
+        shell: ShellArg,
+    },
 }
 
 fn pid_file_path(config: &Config) -> PathBuf {
@@ -550,6 +564,140 @@ async fn handle_predict_next(
     }
 }
 
+fn handle_import(config: &Config, shell_arg: ShellArg) {
+    use command_rec_shared::{
+        build_dedup_set, detect_history_files, import_commands, parse_bash_history,
+        parse_fish_history, parse_zsh_history,
+    };
+    use std::fs::File;
+
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+
+    // Create store
+    let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
+        BackendChoice::Sqlite => {
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path) {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    eprintln!("Failed to open SQLite database: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        BackendChoice::Mongodb => {
+            let conn_str = config
+                .mongodb_connection_string
+                .as_deref()
+                .unwrap_or("mongodb://localhost:27017");
+            match rt.block_on(command_rec_shared::MongoDbStore::connect(conn_str, "command_rec")) {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    eprintln!("Failed to connect to MongoDB: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+    };
+
+    // Determine which files to import
+    let files_to_import: Vec<(ShellType, std::path::PathBuf)> = match shell_arg {
+        ShellArg::Auto => {
+            let detected = detect_history_files();
+            if detected.is_empty() {
+                eprintln!("No shell history files found. Try specifying --shell explicitly.");
+                process::exit(1);
+            }
+            println!("Auto-detected {} history file(s)", detected.len());
+            detected
+        }
+        ShellArg::Zsh => {
+            let path = dirs::home_dir()
+                .unwrap_or_default()
+                .join(".zsh_history");
+            if !path.exists() {
+                eprintln!("Zsh history file not found at {}", path.display());
+                process::exit(1);
+            }
+            vec![(ShellType::Zsh, path)]
+        }
+        ShellArg::Bash => {
+            let path = dirs::home_dir()
+                .unwrap_or_default()
+                .join(".bash_history");
+            if !path.exists() {
+                eprintln!("Bash history file not found at {}", path.display());
+                process::exit(1);
+            }
+            vec![(ShellType::Bash, path)]
+        }
+        ShellArg::Fish => {
+            let path = dirs::data_local_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
+                .unwrap_or_default()
+                .join("fish")
+                .join("fish_history");
+            if !path.exists() {
+                eprintln!("Fish history file not found at {}", path.display());
+                process::exit(1);
+            }
+            vec![(ShellType::Fish, path)]
+        }
+    };
+
+    // Build dedup set
+    let dedup = rt.block_on(build_dedup_set(store.as_ref())).unwrap_or_default();
+
+    let mut total_result = ImportResult {
+        total_parsed: 0,
+        imported: 0,
+        skipped_duplicates: 0,
+    };
+
+    for (shell_type, path) in &files_to_import {
+        let shell_name = match shell_type {
+            ShellType::Zsh => "zsh",
+            ShellType::Bash => "bash",
+            ShellType::Fish => "fish",
+        };
+        println!("Importing {} history from {}...", shell_name, path.display());
+
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("Failed to open {}: {e}", path.display());
+                continue;
+            }
+        };
+
+        let entries = match shell_type {
+            ShellType::Zsh => parse_zsh_history(file),
+            ShellType::Bash => parse_bash_history(file),
+            ShellType::Fish => parse_fish_history(file),
+        };
+
+        let count = entries.len();
+        match rt.block_on(import_commands(store.as_ref(), entries, &dedup)) {
+            Ok(result) => {
+                println!(
+                    "  Parsed: {}, Imported: {}, Skipped (duplicates): {}",
+                    result.total_parsed, result.imported, result.skipped_duplicates
+                );
+                total_result.total_parsed += result.total_parsed;
+                total_result.imported += result.imported;
+                total_result.skipped_duplicates += result.skipped_duplicates;
+            }
+            Err(e) => {
+                eprintln!("  Failed to import {} entries from {}: {e}", count, path.display());
+            }
+        }
+    }
+
+    println!(
+        "\nImport complete: {} parsed, {} imported, {} duplicates skipped",
+        total_result.total_parsed, total_result.imported, total_result.skipped_duplicates
+    );
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -565,6 +713,7 @@ fn main() {
         Commands::Start => handle_start(&config),
         Commands::Stop => handle_stop(&config),
         Commands::Status => handle_status(&config),
+        Commands::Import { shell } => handle_import(&config, shell),
     }
 }
 

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod embedder;
+pub mod import;
 pub mod ipc;
 pub mod mongodb_store;
 pub mod scoring;
@@ -19,3 +20,8 @@ pub use session::{generate_session_id, validate_session_id, SessionError};
 pub use sqlite_store::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};
 pub use types::{Command, CommandCandidate, Recommendation, SearchQuery};
+
+pub use import::{
+    detect_history_files, import_commands, parse_bash_history, parse_fish_history,
+    parse_zsh_history, build_dedup_set, ImportResult, ShellType,
+};
