@@ -88,6 +88,7 @@ impl SqliteStore {
             CREATE INDEX IF NOT EXISTS idx_commands_cwd ON commands(cwd);
             CREATE INDEX IF NOT EXISTS idx_commands_repo ON commands(repo);
             CREATE INDEX IF NOT EXISTS idx_commands_timestamp ON commands(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_commands_command ON commands(command);
 
             CREATE TABLE IF NOT EXISTS transitions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,6 +159,21 @@ impl SqliteStore {
         })
         .map_err(|e| StorageError::Database(format!("failed to create USearch index: {e}")))?;
 
+        // Pre-count and reserve capacity once
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE embedding IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_db_err)?;
+
+        if total > 0 {
+            if let Err(e) = index.reserve(total as usize) {
+                tracing::warn!("Failed to reserve USearch capacity during init: {e}");
+            }
+        }
+
         // Load existing embeddings from SQLite into the index
         let mut stmt = conn
             .prepare("SELECT id, embedding FROM commands WHERE embedding IS NOT NULL")
@@ -180,9 +196,6 @@ impl SqliteStore {
                     .chunks_exact(4)
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect();
-                if let Err(e) = index.reserve((count + 1) as usize) {
-                    tracing::warn!("Failed to reserve USearch capacity during init: {e}");
-                }
                 if let Err(e) = index.add(id as u64, &floats) {
                     tracing::warn!("Failed to add embedding to USearch index during init: {e}");
                 }
@@ -208,6 +221,10 @@ impl SqliteStore {
         let fts_query = query
             .query
             .split_whitespace()
+            .filter(|word| {
+                let upper = word.to_uppercase();
+                !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR")
+            })
             .map(|word| format!("\"{}\"*", word.replace('"', "")))
             .collect::<Vec<_>>()
             .join(" ");
@@ -216,28 +233,44 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        let mut sql = String::from(
-            "SELECT c.command, c.cwd, c.repo, c.timestamp, c.exit_code, c.session_id, f.rank
-             FROM commands_fts f
-             JOIN commands c ON c.id = f.rowid
-             WHERE commands_fts MATCH ?1",
-        );
+        // Use a subquery to correctly attribute cwd/repo/etc. to the most recent
+        // row per command, while counting frequency via GROUP BY.
+        // The subquery groups FTS5 matches by command text, computing:
+        //   - freq (COUNT)
+        //   - latest_id (MAX(id) — the most recent row)
+        //   - best_rank (MIN(rank) — best FTS5 score, lower = better)
+        // The outer query joins back to `commands` on latest_id to get correct
+        // cwd, repo, exit_code, session_id from the most recent occurrence.
+        let mut sub_where = String::from("commands_fts MATCH ?1");
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
             vec![Box::new(fts_query)];
         let mut param_idx = 2;
 
         if let Some(ref repo) = query.repo_filter {
-            sql.push_str(&format!(" AND c.repo = ?{param_idx}"));
+            sub_where.push_str(&format!(" AND c.repo = ?{param_idx}"));
             param_values.push(Box::new(repo.clone()));
             param_idx += 1;
         }
         if let Some(ref cwd) = query.cwd_filter {
-            sql.push_str(&format!(" AND c.cwd = ?{param_idx}"));
+            sub_where.push_str(&format!(" AND c.cwd = ?{param_idx}"));
             param_values.push(Box::new(cwd.clone()));
             param_idx += 1;
         }
-        sql.push_str(" ORDER BY f.rank");
-        sql.push_str(&format!(" LIMIT ?{param_idx}"));
+
+        let sql = format!(
+            "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
+                    latest.exit_code, latest.session_id, sub.best_rank, sub.freq
+             FROM (
+                 SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank
+                 FROM commands_fts f
+                 JOIN commands c ON c.id = f.rowid
+                 WHERE {sub_where}
+                 GROUP BY c.command
+             ) sub
+             JOIN commands latest ON latest.id = sub.latest_id
+             ORDER BY sub.best_rank
+             LIMIT ?{param_idx}"
+        );
         param_values.push(Box::new(limit as i64));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -253,19 +286,21 @@ impl SqliteStore {
                 let exit_code: i32 = row.get(4)?;
                 let session_id: String = row.get(5)?;
                 let rank: f64 = row.get(6)?;
-                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, rank))
+                let freq: i64 = row.get(7)?;
+                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, rank, freq))
             })
             .map_err(map_db_err)?;
 
         let mut results = Vec::new();
         for row in rows {
-            let (cmd, cwd, repo, ts_str, exit_code, session_id, rank) =
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, rank, freq) =
                 row.map_err(map_db_err)?;
             let timestamp: DateTime<Utc> = ts_str
                 .parse()
                 .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
             let mut raw_scores = HashMap::new();
             raw_scores.insert("fts5_rank".to_string(), -rank);
+            raw_scores.insert("frequency".to_string(), freq as f64);
             results.push(CommandCandidate {
                 command: Command {
                     command: cmd,
@@ -459,7 +494,13 @@ impl HistoryStore for SqliteStore {
             // Over-fetch from each source for better candidate pool after merging
             let search_limit = query.limit * 2;
 
-            let fts_results = SqliteStore::fts5_search(&conn, &query, search_limit)?;
+            let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("FTS5 search failed (likely bad query): {e}");
+                    Vec::new()
+                }
+            };
 
             #[cfg(feature = "neural-embeddings")]
             let vec_results = SqliteStore::usearch_search_inner(&conn, &query, search_limit, &embedder, &vector_index)?;
@@ -654,6 +695,64 @@ impl HistoryStore for SqliteStore {
                 set.insert(row.map_err(map_db_err)?);
             }
             Ok(set)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn prune_commands(&self, max_commands: u64, max_age_days: u64) -> Result<u64, StorageError> {
+        let conn = self.conn.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            let mut total_deleted = 0u64;
+
+            // Phase 1: age-based pruning
+            if max_age_days > 0 {
+                let cutoff = chrono::Utc::now() - chrono::Duration::days(max_age_days as i64);
+                let cutoff_str = cutoff.to_rfc3339();
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM commands WHERE timestamp < ?1",
+                        params![cutoff_str],
+                    )
+                    .map_err(map_db_err)?;
+                total_deleted += deleted as u64;
+            }
+
+            // Phase 2: count-based pruning (keep most recent)
+            if max_commands > 0 {
+                let count: u64 = conn
+                    .query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0))
+                    .map_err(map_db_err)?;
+
+                if count > max_commands {
+                    let deleted = conn
+                        .execute(
+                            "DELETE FROM commands WHERE id NOT IN (
+                                SELECT id FROM commands ORDER BY timestamp DESC LIMIT ?1
+                            )",
+                            params![max_commands as i64],
+                        )
+                        .map_err(map_db_err)?;
+                    total_deleted += deleted as u64;
+                }
+            }
+
+            // Phase 3: clean up orphaned transitions
+            if total_deleted > 0 {
+                let _ = conn.execute(
+                    "DELETE FROM transitions
+                     WHERE from_command NOT IN (SELECT DISTINCT command FROM commands)
+                        OR to_command NOT IN (SELECT DISTINCT command FROM commands)",
+                    [],
+                );
+            }
+
+            Ok(total_deleted)
         })
         .await
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
@@ -1057,5 +1156,142 @@ mod tests {
         // final truncation to query.limit happens in the daemon after scoring.
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 10); // 5 * 2 = 10 over-fetch
+    }
+
+    #[tokio::test]
+    async fn test_prune_by_max_commands() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        for i in 0..20 {
+            store
+                .save_command(&make_command(&format!("cmd-{i}"), "/home", None, "s1"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.count_commands().await.unwrap(), 20);
+
+        // Keep only 10 most recent
+        let deleted = store.prune_commands(10, 0).await.unwrap();
+        assert_eq!(deleted, 10);
+        assert_eq!(store.count_commands().await.unwrap(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_prune_by_age() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Insert an old command (400 days ago)
+        let old_cmd = Command {
+            command: "old-command".to_string(),
+            cwd: "/home".to_string(),
+            repo: None,
+            timestamp: Utc::now() - chrono::Duration::days(400),
+            exit_code: 0,
+            session_id: "s1".to_string(),
+        };
+        store.save_command(&old_cmd).await.unwrap();
+
+        // Insert a recent command
+        store
+            .save_command(&make_command("recent-command", "/home", None, "s1"))
+            .await
+            .unwrap();
+
+        assert_eq!(store.count_commands().await.unwrap(), 2);
+
+        // Prune commands older than 365 days
+        let deleted = store.prune_commands(0, 365).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(store.count_commands().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_prune_noop_when_unlimited() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("cmd", "/home", None, "s1"))
+            .await
+            .unwrap();
+
+        // 0 means unlimited — should not delete anything
+        let deleted = store.prune_commands(0, 0).await.unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(store.count_commands().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fts5_frequency_count() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Insert "cargo build" 3 times and "cargo test" once
+        for _ in 0..3 {
+            store
+                .save_command(&make_command("cargo build", "/project", None, "s1"))
+                .await
+                .unwrap();
+        }
+        store
+            .save_command(&make_command("cargo test", "/project", None, "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        // GROUP BY collapses to 2 unique commands
+        assert_eq!(results.len(), 2);
+
+        let build = results.iter().find(|r| r.command.command == "cargo build").unwrap();
+        let test = results.iter().find(|r| r.command.command == "cargo test").unwrap();
+        assert_eq!(build.raw_scores["frequency"], 3.0);
+        assert_eq!(test.raw_scores["frequency"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn test_fts5_returns_most_recent_cwd_repo() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // "cargo build" run first in /old-project, then in /new-project
+        let old = Command {
+            command: "cargo build".to_string(),
+            cwd: "/old-project".to_string(),
+            repo: Some("/old-project".to_string()),
+            timestamp: Utc::now() - chrono::Duration::hours(10),
+            exit_code: 0,
+            session_id: "s1".to_string(),
+        };
+        store.save_command(&old).await.unwrap();
+
+        let new = Command {
+            command: "cargo build".to_string(),
+            cwd: "/new-project".to_string(),
+            repo: Some("/new-project".to_string()),
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: "s1".to_string(),
+        };
+        store.save_command(&new).await.unwrap();
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 1); // grouped by command text
+        // Should return the MOST RECENT cwd/repo (MAX(id) = latest row)
+        assert_eq!(results[0].command.cwd, "/new-project");
+        assert_eq!(results[0].command.repo.as_deref(), Some("/new-project"));
+        assert_eq!(results[0].raw_scores["frequency"], 2.0);
     }
 }

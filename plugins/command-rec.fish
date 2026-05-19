@@ -25,6 +25,27 @@ else
     set -g COMMAND_REC_SESSION_ID (od -x /dev/urandom | head -1 | awk '{print $2$3"-"$4"-"$5"-"$6"-"$7$8$9}')
 end
 
+# Read a boolean config value from config.toml.
+function _command_rec_load_bool
+    set -l key "$argv[1]"
+    set -l default_val "$argv[2]"
+    set -l config_file "$HOME/.config/command-rec/config.toml"
+    if set -q XDG_CONFIG_HOME
+        set config_file "$XDG_CONFIG_HOME/command-rec/config.toml"
+    end
+    if test -f "$config_file"
+        set -l val (grep -E "^\s*$key\s*=" "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')
+        test "$val" = "false"; and echo "false"; and return
+        test "$val" = "true"; and echo "true"; and return
+    end
+    echo "$default_val"
+end
+
+# Load feature toggles
+set -g COMMAND_REC_ENABLE_OVERLAY (_command_rec_load_bool enable_overlay true)
+set -g COMMAND_REC_ENABLE_PREDICTIONS (_command_rec_load_bool enable_predictions true)
+set -g COMMAND_REC_ENABLE_GHOST_TEXT (_command_rec_load_bool enable_ghost_text true)
+
 # Internal state
 set -g _command_rec_cmd ""
 set -g _command_rec_exit_code 0
@@ -171,8 +192,10 @@ function _command_rec_postexec --on-event fish_postexec
     disown 2>/dev/null
 
     # Fetch predictions for the next command (synchronous, < 10ms)
-    _command_rec_fetch_predictions "$cmd"
-    _command_rec_show_predictions
+    if test "$COMMAND_REC_ENABLE_PREDICTIONS" = "true"
+        _command_rec_fetch_predictions "$cmd"
+        _command_rec_show_predictions
+    end
 end
 
 # ---------------------------------------------------------------------------
@@ -520,7 +543,9 @@ function _command_rec_bind_overlay
     set -l fish_key (_command_rec_parse_keybinding_fish "$kb")
     bind "$fish_key" _command_rec_overlay
 end
-_command_rec_bind_overlay
+if test "$COMMAND_REC_ENABLE_OVERLAY" = "true"
+    _command_rec_bind_overlay
+end
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution
@@ -590,16 +615,7 @@ function _command_rec_show_predictions
     printf '\e[2m%s\e[0m\n' "$msg"
 end
 
-# Tab handler: accept first prediction if command line is empty, else default completion.
-function _command_rec_accept_prediction_tab
-    if test -z (commandline); and set -q _command_rec_fish_predictions[1]
-        commandline -r -- "$_command_rec_fish_predictions[1]"
-        set -g _command_rec_fish_predictions
-    else
-        commandline -f complete
-    end
-end
-bind \t _command_rec_accept_prediction_tab
+# Tab binding is registered below alongside ghost text handling.
 
 # ---------------------------------------------------------------------------
 # Prefix predictions: suggest commands as the user types (ghost text)
@@ -607,7 +623,13 @@ bind \t _command_rec_accept_prediction_tab
 
 set -g _command_rec_fish_prefix_suggestion ""
 set -g _command_rec_fish_prefix_ghost_len 0
-set -g _command_rec_fish_prefix_last_s 0
+set -g _command_rec_fish_prefix_last_ms 0
+
+# Check if high-precision time is available (date +%s%N works on Linux, not macOS)
+set -g _command_rec_fish_has_nanoseconds false
+if date +%s%N 2>/dev/null | string match -qr '^\d+$'
+    set -g _command_rec_fish_has_nanoseconds true
+end
 
 # Read debounce interval from config.toml (default 100ms).
 function _command_rec_load_debounce_ms
@@ -698,12 +720,23 @@ function _command_rec_type_and_suggest
     set -l char "$argv[1]"
     commandline -i -- "$char"
 
-    # Debounce (seconds-based, compare with threshold in ms)
-    set -l now (date +%s)
-    set -l elapsed_ms (math "($now - $_command_rec_fish_prefix_last_s) * 1000")
-    if test "$elapsed_ms" -ge "$COMMAND_REC_DEBOUNCE_MS"
-        set -g _command_rec_fish_prefix_last_s "$now"
-        _command_rec_prefix_search (commandline)
+    # Debounce with best available precision
+    if test "$_command_rec_fish_has_nanoseconds" = "true"
+        set -l now_ns (date +%s%N)
+        set -l elapsed_ms (math "($now_ns - $_command_rec_fish_prefix_last_ms * 1000000) / 1000000")
+        if test "$elapsed_ms" -ge "$COMMAND_REC_DEBOUNCE_MS"
+            set -g _command_rec_fish_prefix_last_ms (math "$now_ns / 1000000")
+            _command_rec_prefix_search (commandline)
+        end
+    else
+        # macOS fallback: second-precision, use 1000ms minimum threshold
+        set -l now_s (date +%s)
+        set -l threshold (math "max($COMMAND_REC_DEBOUNCE_MS, 1000)")
+        set -l elapsed_ms (math "($now_s * 1000 - $_command_rec_fish_prefix_last_ms)")
+        if test "$elapsed_ms" -ge "$threshold"
+            set -g _command_rec_fish_prefix_last_ms (math "$now_s * 1000")
+            _command_rec_prefix_search (commandline)
+        end
     end
 
     _command_rec_draw_fish_ghost (commandline)
@@ -747,7 +780,9 @@ function _command_rec_bind_prefix_keys
     bind \x7f _command_rec_backspace_suggest
     bind \e\[C _command_rec_forward_char_suggest
 end
-_command_rec_bind_prefix_keys
+if test "$COMMAND_REC_ENABLE_GHOST_TEXT" = "true"
+    _command_rec_bind_prefix_keys
+end
 
 # Update Tab handler to also accept prefix suggestions.
 function _command_rec_accept_prediction_tab
@@ -764,4 +799,6 @@ function _command_rec_accept_prediction_tab
         commandline -f complete
     end
 end
-bind \t _command_rec_accept_prediction_tab
+if test "$COMMAND_REC_ENABLE_GHOST_TEXT" = "true"; or test "$COMMAND_REC_ENABLE_PREDICTIONS" = "true"
+    bind \t _command_rec_accept_prediction_tab
+end

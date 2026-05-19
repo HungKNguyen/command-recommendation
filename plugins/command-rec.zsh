@@ -11,6 +11,27 @@ COMMAND_REC_BIN="${COMMAND_REC_BIN:-command-rec}"
 COMMAND_REC_SESSION_ID="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || od -x /dev/urandom | head -1 | awk '{print $2$3"-"$4"-"$5"-"$6"-"$7$8$9}')"
 COMMAND_REC_SESSION_ID="${COMMAND_REC_SESSION_ID:l}" # lowercase
 
+# Read a boolean config value from config.toml (default: true).
+_command_rec_load_bool() {
+    local key="$1" default_val="$2"
+    local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
+    if [[ -f "$config_file" ]]; then
+        local val
+        val="$(grep -E "^\s*${key}\s*=" "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')"
+        [[ "$val" == "false" ]] && { printf 'false'; return; }
+        [[ "$val" == "true" ]] && { printf 'true'; return; }
+    fi
+    printf '%s' "$default_val"
+}
+
+# Load feature toggles
+typeset -g COMMAND_REC_ENABLE_OVERLAY
+COMMAND_REC_ENABLE_OVERLAY="$(_command_rec_load_bool enable_overlay true)"
+typeset -g COMMAND_REC_ENABLE_PREDICTIONS
+COMMAND_REC_ENABLE_PREDICTIONS="$(_command_rec_load_bool enable_predictions true)"
+typeset -g COMMAND_REC_ENABLE_GHOST_TEXT
+COMMAND_REC_ENABLE_GHOST_TEXT="$(_command_rec_load_bool enable_ghost_text true)"
+
 # Internal state
 typeset -g _command_rec_cmd=""
 typeset -g _command_rec_start_time=""
@@ -152,7 +173,7 @@ _command_rec_precmd() {
     disown 2>/dev/null
 
     # Fetch predictions for the next command (synchronous, < 10ms)
-    _command_rec_fetch_predictions "$cmd"
+    [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]] && _command_rec_fetch_predictions "$cmd"
 }
 
 # Register hooks if not already registered.
@@ -512,7 +533,7 @@ _command_rec_bind_overlay() {
     _crec_zsh_key="$(_command_rec_parse_keybinding "$_crec_kb")"
     bindkey "$_crec_zsh_key" _command_rec_overlay_widget
 }
-_command_rec_bind_overlay
+[[ "$COMMAND_REC_ENABLE_OVERLAY" == "true" ]] && _command_rec_bind_overlay
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution
@@ -584,20 +605,22 @@ _command_rec_show_predictions_zle() {
     fi
 }
 
-# Register zle-line-init for prediction display.
-# shellcheck disable=SC2296
-if (( ${+widgets[zle-line-init]} )); then
-    zle -A zle-line-init _command_rec_orig_line_init
-    _command_rec_zle_line_init() {
-        zle _command_rec_orig_line_init 2>/dev/null
-        _command_rec_show_predictions_zle
-    }
-else
-    _command_rec_zle_line_init() {
-        _command_rec_show_predictions_zle
-    }
+# Register zle-line-init for prediction display (only if predictions enabled).
+if [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
+    # shellcheck disable=SC2296
+    if (( ${+widgets[zle-line-init]} )); then
+        zle -A zle-line-init _command_rec_orig_line_init
+        _command_rec_zle_line_init() {
+            zle _command_rec_orig_line_init 2>/dev/null
+            _command_rec_show_predictions_zle
+        }
+    else
+        _command_rec_zle_line_init() {
+            _command_rec_show_predictions_zle
+        }
+    fi
+    zle -N zle-line-init _command_rec_zle_line_init
 fi
-zle -N zle-line-init _command_rec_zle_line_init
 
 # ---------------------------------------------------------------------------
 # Prefix predictions: suggest commands as the user types (ghost text)
@@ -694,36 +717,38 @@ _command_rec_self_insert_widget() {
 
     _command_rec_update_postdisplay
 }
-zle -N self-insert _command_rec_self_insert_widget
+if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" ]]; then
+    zle -N self-insert _command_rec_self_insert_widget
 
-# backward-delete-char wrapper: delete, search, show ghost text.
-_command_rec_backward_delete_widget() {
-    zle .backward-delete-char
-    _command_rec_prefix_suggestion=""
-
-    if [[ -n "$BUFFER" ]]; then
-        _command_rec_prefix_search "$BUFFER"
-    fi
-
-    _command_rec_update_postdisplay
-}
-zle -N backward-delete-char _command_rec_backward_delete_widget
-
-# forward-char wrapper: accept suggestion at end-of-line, else move forward.
-_command_rec_forward_char_widget() {
-    if [[ -n "$_command_rec_prefix_suggestion" && "$CURSOR" -eq "${#BUFFER}" ]]; then
-        # shellcheck disable=SC2034
-        BUFFER="$_command_rec_prefix_suggestion"
-        # shellcheck disable=SC2034
-        CURSOR=${#BUFFER}
+    # backward-delete-char wrapper: delete, search, show ghost text.
+    _command_rec_backward_delete_widget() {
+        zle .backward-delete-char
         _command_rec_prefix_suggestion=""
-        # shellcheck disable=SC2034
-        POSTDISPLAY=""
-    else
-        zle .forward-char
-    fi
-}
-zle -N forward-char _command_rec_forward_char_widget
+
+        if [[ -n "$BUFFER" ]]; then
+            _command_rec_prefix_search "$BUFFER"
+        fi
+
+        _command_rec_update_postdisplay
+    }
+    zle -N backward-delete-char _command_rec_backward_delete_widget
+
+    # forward-char wrapper: accept suggestion at end-of-line, else move forward.
+    _command_rec_forward_char_widget() {
+        if [[ -n "$_command_rec_prefix_suggestion" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+            # shellcheck disable=SC2034
+            BUFFER="$_command_rec_prefix_suggestion"
+            # shellcheck disable=SC2034
+            CURSOR=${#BUFFER}
+            _command_rec_prefix_suggestion=""
+            # shellcheck disable=SC2034
+            POSTDISPLAY=""
+        else
+            zle .forward-char
+        fi
+    }
+    zle -N forward-char _command_rec_forward_char_widget
+fi
 
 # Tab widget: prefix suggestion > post-command prediction > default completion.
 _command_rec_accept_prediction() {
@@ -748,5 +773,7 @@ _command_rec_accept_prediction() {
         zle expand-or-complete
     fi
 }
-zle -N _command_rec_accept_prediction
-bindkey '\t' _command_rec_accept_prediction
+if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" || "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
+    zle -N _command_rec_accept_prediction
+    bindkey '\t' _command_rec_accept_prediction
+fi

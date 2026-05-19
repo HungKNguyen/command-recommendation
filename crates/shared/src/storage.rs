@@ -59,4 +59,10 @@ pub trait HistoryStore: Send + Sync {
     /// Get (command_text, timestamp_rfc3339) pairs for previously imported commands.
     /// Imported commands are identified by having an empty cwd field.
     async fn get_imported_commands(&self) -> Result<HashSet<(String, String)>, StorageError>;
+
+    /// Prune old commands based on retention policy.
+    /// - `max_commands`: keep at most this many (0 = unlimited)
+    /// - `max_age_days`: delete commands older than this (0 = unlimited)
+    /// Returns the number of deleted records.
+    async fn prune_commands(&self, max_commands: u64, max_age_days: u64) -> Result<u64, StorageError>;
 }

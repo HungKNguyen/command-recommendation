@@ -250,7 +250,21 @@ impl MongoDbStore {
         let pipeline = vec![
             doc! { "$match": &filter },
             doc! { "$addFields": { "text_score": { "$meta": "textScore" } } },
-            doc! { "$sort": { "text_score": { "$meta": "textScore" } } },
+            // Sort by timestamp DESC so $first picks the most recent doc per command
+            doc! { "$sort": { "timestamp": -1 } },
+            // Group by command text to get frequency count, keep most recent occurrence
+            doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "text_score": { "$max": "$text_score" },
+                "frequency": { "$sum": 1_i64 },
+            }},
+            doc! { "$sort": { "text_score": -1 } },
             doc! { "$limit": limit as i64 },
         ];
 
@@ -261,9 +275,11 @@ impl MongoDbStore {
             let doc = doc_result.map_err(map_db_err)?;
             let command = doc_to_command(&doc)?;
             let text_score = doc.get_f64("text_score").unwrap_or(0.0);
+            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
 
             let mut raw_scores = std::collections::HashMap::new();
             raw_scores.insert("text_score".to_string(), text_score);
+            raw_scores.insert("frequency".to_string(), frequency);
 
             results.push(CommandCandidate {
                 command,
@@ -441,6 +457,85 @@ impl HistoryStore for MongoDbStore {
         }
 
         Ok(set)
+    }
+
+    async fn prune_commands(&self, max_commands: u64, max_age_days: u64) -> Result<u64, StorageError> {
+        let mut total_deleted = 0u64;
+
+        // Phase 1: age-based pruning
+        if max_age_days > 0 {
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(max_age_days as i64);
+            let cutoff_bson = bson::DateTime::from_millis(cutoff.timestamp_millis());
+            let result = self
+                .commands
+                .delete_many(doc! { "timestamp": { "$lt": cutoff_bson } })
+                .await
+                .map_err(map_db_err)?;
+            total_deleted += result.deleted_count;
+        }
+
+        // Phase 2: count-based pruning (keep most recent, delete by _id for precision)
+        if max_commands > 0 {
+            let count = self
+                .commands
+                .count_documents(doc! {})
+                .await
+                .map_err(map_db_err)?;
+
+            if count > max_commands {
+                use futures_util::StreamExt;
+                use mongodb::options::FindOptions;
+
+                let to_delete = count - max_commands;
+                let options = FindOptions::builder()
+                    .sort(doc! { "timestamp": 1 }) // oldest first
+                    .limit(to_delete as i64)
+                    .projection(doc! { "_id": 1 })
+                    .build();
+
+                let mut cursor = self
+                    .commands
+                    .find(doc! {})
+                    .with_options(options)
+                    .await
+                    .map_err(map_db_err)?;
+
+                let mut ids: Vec<bson::Bson> = Vec::new();
+                while let Some(doc_result) = cursor.next().await {
+                    let doc = doc_result.map_err(map_db_err)?;
+                    if let Some(id) = doc.get("_id") {
+                        ids.push(id.clone());
+                    }
+                }
+
+                if !ids.is_empty() {
+                    let result = self
+                        .commands
+                        .delete_many(doc! { "_id": { "$in": ids } })
+                        .await
+                        .map_err(map_db_err)?;
+                    total_deleted += result.deleted_count;
+                }
+            }
+        }
+
+        // Phase 3: clean up orphaned transitions
+        if total_deleted > 0 {
+            if let Ok(command_values) = self.commands.distinct("command", doc! {}).await {
+                let command_strings: Vec<Bson> = command_values;
+                let _ = self
+                    .transitions
+                    .delete_many(doc! {
+                        "$or": [
+                            { "from_command": { "$nin": &command_strings } },
+                            { "to_command": { "$nin": &command_strings } },
+                        ]
+                    })
+                    .await;
+            }
+        }
+
+        Ok(total_deleted)
     }
 }
 

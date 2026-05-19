@@ -16,22 +16,101 @@ pub enum ConfigError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendChoice {
+    #[default]
     Sqlite,
     Mongodb,
 }
 
-impl Default for BackendChoice {
+/// Configurable scoring weights for the recommendation engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoringWeights {
+    #[serde(default = "default_repo_weight")]
+    pub repo_weight: f64,
+    #[serde(default = "default_cwd_weight")]
+    pub cwd_weight: f64,
+    #[serde(default = "default_recency_weight")]
+    pub recency_weight: f64,
+    #[serde(default = "default_frequency_weight")]
+    pub frequency_weight: f64,
+    #[serde(default = "default_fuzzy_match_weight")]
+    pub fuzzy_match_weight: f64,
+    #[serde(default = "default_markov_weight")]
+    pub markov_weight: f64,
+    #[serde(default = "default_embedding_weight")]
+    pub embedding_weight: f64,
+    #[serde(default = "default_recency_half_life_hours")]
+    pub recency_half_life_hours: f64,
+}
+
+impl Default for ScoringWeights {
     fn default() -> Self {
-        Self::Sqlite
+        Self {
+            repo_weight: default_repo_weight(),
+            cwd_weight: default_cwd_weight(),
+            recency_weight: default_recency_weight(),
+            frequency_weight: default_frequency_weight(),
+            fuzzy_match_weight: default_fuzzy_match_weight(),
+            markov_weight: default_markov_weight(),
+            embedding_weight: default_embedding_weight(),
+            recency_half_life_hours: default_recency_half_life_hours(),
+        }
+    }
+}
+
+/// Data retention configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionConfig {
+    /// Maximum number of stored commands. 0 = unlimited.
+    #[serde(default = "default_max_commands")]
+    pub max_commands: u64,
+    /// Maximum age of stored commands in days. 0 = unlimited.
+    #[serde(default = "default_max_age_days")]
+    pub max_age_days: u64,
+    /// How often (in hours) the daemon checks for pruning. 0 = disabled.
+    #[serde(default = "default_prune_interval_hours")]
+    pub prune_interval_hours: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            max_commands: default_max_commands(),
+            max_age_days: default_max_age_days(),
+            prune_interval_hours: default_prune_interval_hours(),
+        }
+    }
+}
+
+/// Feature toggles for shell plugin behavior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureToggles {
+    /// Enable/disable the Ctrl-G search overlay.
+    #[serde(default = "default_true")]
+    pub enable_overlay: bool,
+    /// Enable/disable post-command predictions.
+    #[serde(default = "default_true")]
+    pub enable_predictions: bool,
+    /// Enable/disable ghost text (prefix suggestions as you type).
+    #[serde(default = "default_true")]
+    pub enable_ghost_text: bool,
+}
+
+impl Default for FeatureToggles {
+    fn default() -> Self {
+        Self {
+            enable_overlay: true,
+            enable_predictions: true,
+            enable_ghost_text: true,
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    #[serde(default = "default_backend")]
+    #[serde(default)]
     pub backend: BackendChoice,
 
     #[serde(default = "default_sqlite_path")]
@@ -49,15 +128,17 @@ pub struct Config {
     #[serde(default = "default_keybinding")]
     pub keybinding: String,
 
-    #[serde(default = "default_embedding_weight")]
-    pub embedding_weight: f64,
-
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
-}
 
-fn default_backend() -> BackendChoice {
-    BackendChoice::Sqlite
+    #[serde(default)]
+    pub scoring: ScoringWeights,
+
+    #[serde(default)]
+    pub retention: RetentionConfig,
+
+    #[serde(default)]
+    pub features: FeatureToggles,
 }
 
 fn config_dir() -> PathBuf {
@@ -82,25 +163,38 @@ fn default_mongodb_database_name() -> String {
     "command_rec".to_string()
 }
 
-fn default_embedding_weight() -> f64 {
-    2.0
-}
-
 fn default_debounce_ms() -> u64 {
     100
 }
 
+fn default_repo_weight() -> f64 { 3.0 }
+fn default_cwd_weight() -> f64 { 2.0 }
+fn default_recency_weight() -> f64 { 1.5 }
+fn default_frequency_weight() -> f64 { 1.0 }
+fn default_fuzzy_match_weight() -> f64 { 1.5 }
+fn default_markov_weight() -> f64 { 2.5 }
+fn default_embedding_weight() -> f64 { 2.0 }
+fn default_recency_half_life_hours() -> f64 { 24.0 }
+
+fn default_max_commands() -> u64 { 50_000 }
+fn default_max_age_days() -> u64 { 365 }
+fn default_prune_interval_hours() -> u64 { 24 }
+
+fn default_true() -> bool { true }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            backend: default_backend(),
+            backend: BackendChoice::default(),
             sqlite_db_path: default_sqlite_path(),
             mongodb_connection_string: None,
             mongodb_database_name: default_mongodb_database_name(),
             socket_path: default_socket_path(),
             keybinding: default_keybinding(),
-            embedding_weight: default_embedding_weight(),
             debounce_ms: default_debounce_ms(),
+            scoring: ScoringWeights::default(),
+            retention: RetentionConfig::default(),
+            features: FeatureToggles::default(),
         }
     }
 }
@@ -152,8 +246,35 @@ mod tests {
         assert!(config.socket_path.ends_with("daemon.sock"));
         assert_eq!(config.keybinding, "ctrl-g");
         assert!(config.mongodb_connection_string.is_none());
-        assert!((config.embedding_weight - 2.0).abs() < f64::EPSILON);
         assert_eq!(config.debounce_ms, 100);
+    }
+
+    #[test]
+    fn test_default_scoring_weights() {
+        let w = ScoringWeights::default();
+        assert!((w.repo_weight - 3.0).abs() < f64::EPSILON);
+        assert!((w.cwd_weight - 2.0).abs() < f64::EPSILON);
+        assert!((w.recency_weight - 1.5).abs() < f64::EPSILON);
+        assert!((w.frequency_weight - 1.0).abs() < f64::EPSILON);
+        assert!((w.fuzzy_match_weight - 1.5).abs() < f64::EPSILON);
+        assert!((w.markov_weight - 2.5).abs() < f64::EPSILON);
+        assert!((w.embedding_weight - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_default_retention() {
+        let r = RetentionConfig::default();
+        assert_eq!(r.max_commands, 50_000);
+        assert_eq!(r.max_age_days, 365);
+        assert_eq!(r.prune_interval_hours, 24);
+    }
+
+    #[test]
+    fn test_default_feature_toggles() {
+        let f = FeatureToggles::default();
+        assert!(f.enable_overlay);
+        assert!(f.enable_predictions);
+        assert!(f.enable_ghost_text);
     }
 
     #[test]
@@ -205,20 +326,65 @@ mongodb_connection_string = "mongodb+srv://user:pass@cluster.example.com/db"
     }
 
     #[test]
-    fn test_parse_toml_embedding_weight() {
+    fn test_parse_toml_scoring_weights() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(
             f,
             r#"
-backend = "mongodb"
-mongodb_connection_string = "mongodb+srv://user:pass@cluster.example.com/db"
-embedding_weight = 3.5
+[scoring]
+repo_weight = 5.0
+embedding_weight = 0.0
+fuzzy_match_weight = 10.0
 "#
         )
         .unwrap();
 
         let config = Config::load_from(f.path()).unwrap();
-        assert!((config.embedding_weight - 3.5).abs() < f64::EPSILON);
+        assert!((config.scoring.repo_weight - 5.0).abs() < f64::EPSILON);
+        assert!((config.scoring.embedding_weight - 0.0).abs() < f64::EPSILON);
+        assert!((config.scoring.fuzzy_match_weight - 10.0).abs() < f64::EPSILON);
+        // Unset fields use defaults
+        assert!((config.scoring.cwd_weight - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_parse_toml_retention() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+[retention]
+max_commands = 1000
+max_age_days = 30
+prune_interval_hours = 6
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+        assert_eq!(config.retention.max_commands, 1000);
+        assert_eq!(config.retention.max_age_days, 30);
+        assert_eq!(config.retention.prune_interval_hours, 6);
+    }
+
+    #[test]
+    fn test_parse_toml_features() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+[features]
+enable_overlay = true
+enable_predictions = false
+enable_ghost_text = false
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+        assert!(config.features.enable_overlay);
+        assert!(!config.features.enable_predictions);
+        assert!(!config.features.enable_ghost_text);
     }
 
     #[test]
@@ -252,5 +418,44 @@ mongodb_database_name = "my_custom_db"
         let err = Config::load_from(f.path()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("failed to parse config file"));
+    }
+
+    #[test]
+    fn test_full_config_toml() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+backend = "sqlite"
+keybinding = "ctrl-g"
+debounce_ms = 200
+
+[scoring]
+repo_weight = 1.0
+cwd_weight = 1.0
+recency_weight = 1.0
+frequency_weight = 1.0
+fuzzy_match_weight = 1.0
+markov_weight = 1.0
+embedding_weight = 1.0
+
+[retention]
+max_commands = 10000
+max_age_days = 90
+prune_interval_hours = 12
+
+[features]
+enable_overlay = true
+enable_predictions = true
+enable_ghost_text = false
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+        assert_eq!(config.debounce_ms, 200);
+        assert!((config.scoring.repo_weight - 1.0).abs() < f64::EPSILON);
+        assert_eq!(config.retention.max_commands, 10000);
+        assert!(!config.features.enable_ghost_text);
     }
 }

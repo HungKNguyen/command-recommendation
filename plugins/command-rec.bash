@@ -11,6 +11,24 @@ COMMAND_REC_BIN="${COMMAND_REC_BIN:-command-rec}"
 COMMAND_REC_SESSION_ID="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || od -x /dev/urandom | head -1 | awk '{print $2$3"-"$4"-"$5"-"$6"-"$7$8$9}')"
 COMMAND_REC_SESSION_ID="${COMMAND_REC_SESSION_ID,,}" # lowercase (bash 4+)
 
+# Read a boolean config value from config.toml.
+_command_rec_load_bool() {
+    local key="$1" default_val="$2"
+    local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
+    if [[ -f "$config_file" ]]; then
+        local val
+        val="$(grep -E "^\s*${key}\s*=" "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')"
+        [[ "$val" == "false" ]] && { printf 'false'; return; }
+        [[ "$val" == "true" ]] && { printf 'true'; return; }
+    fi
+    printf '%s' "$default_val"
+}
+
+# Load feature toggles
+COMMAND_REC_ENABLE_OVERLAY="$(_command_rec_load_bool enable_overlay true)"
+COMMAND_REC_ENABLE_PREDICTIONS="$(_command_rec_load_bool enable_predictions true)"
+COMMAND_REC_ENABLE_GHOST_TEXT="$(_command_rec_load_bool enable_ghost_text true)"
+
 # Internal state
 _command_rec_cmd=""
 _command_rec_last_exit=0
@@ -167,16 +185,18 @@ _command_rec_prompt_command() {
 
     _command_rec_capturing=0
 
-    # Restore default Tab binding from any previous prediction cycle
-    bind '"\t": complete' 2>/dev/null
+    if [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
+        # Restore default Tab binding from any previous prediction cycle
+        bind '"\t": complete' 2>/dev/null
 
-    # Fetch and display predictions for the next command (synchronous, < 10ms)
-    _command_rec_fetch_predictions "$cmd"
-    _command_rec_show_predictions
+        # Fetch and display predictions for the next command (synchronous, < 10ms)
+        _command_rec_fetch_predictions "$cmd"
+        _command_rec_show_predictions
 
-    # Bind Tab to prediction acceptance if predictions are available
-    if (( ${#_command_rec_predictions[@]} > 0 )); then
-        bind -x '"\t": _command_rec_accept_prediction'
+        # Bind Tab to prediction acceptance if predictions are available
+        if (( ${#_command_rec_predictions[@]} > 0 )); then
+            bind -x '"\t": _command_rec_accept_prediction'
+        fi
     fi
 }
 
@@ -546,7 +566,7 @@ _command_rec_bind_overlay() {
     _crec_bash_key="$(_command_rec_parse_keybinding_bash "$_crec_kb")"
     bind -x "\"$_crec_bash_key\": _command_rec_overlay"
 }
-_command_rec_bind_overlay
+[[ "$COMMAND_REC_ENABLE_OVERLAY" == "true" ]] && _command_rec_bind_overlay
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution
@@ -796,22 +816,19 @@ _command_rec_bind_prefix_keys() {
     for c in {a..z} {A..Z} {0..9}; do
         bind -x "\"$c\": _command_rec_do_insert $c"
     done
-    bind -x '"-": _command_rec_do_insert -'
-    bind -x '"_": _command_rec_do_insert _'
-    bind -x '".": _command_rec_do_insert .'
-    bind -x '"/": _command_rec_do_insert /'
-    bind -x '"~": _command_rec_do_insert ~'
-    bind -x '":": _command_rec_do_insert :'
+    # Common special characters
+    local -a specials=('-' '_' '.' '/' '~' ':' '@' '#' '$' '%' '^' '&' '*' '(' ')' '+' '=' '{' '}' '[' ']' '|' ',' '<' '>' '?' '!')
+    for c in "${specials[@]}"; do
+        bind -x "\"$c\": _command_rec_do_insert $c"
+    done
     bind -x '" ": _command_rec_do_insert " "'
     # Backspace
     bind -x '"\C-?": _command_rec_do_backspace'
     # Right arrow: accept suggestion or move forward
     bind -x '"\e[C": _command_rec_forward_char'
 }
-_command_rec_bind_prefix_keys
 
 # Update Tab binding to also handle prefix suggestions.
-# Overrides the simpler binding from post-command predictions section.
 _command_rec_accept_or_complete() {
     if [[ -n "$_command_rec_prefix_suggestion" && -n "$READLINE_LINE" ]]; then
         _command_rec_erase_ghost
@@ -825,14 +842,12 @@ _command_rec_accept_or_complete() {
         _command_rec_predictions=()
         bind '"\t": complete' 2>/dev/null
     else
-        # Restore normal completion for this keypress
         _command_rec_prefix_suggestion=""
         _command_rec_prefix_ghost_len=0
     fi
 }
 
-# Re-bind Tab in PROMPT_COMMAND to our unified handler.
-_command_rec_bind_tab_prefix() {
+if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" ]]; then
+    _command_rec_bind_prefix_keys
     bind -x '"\t": _command_rec_accept_or_complete'
-}
-_command_rec_bind_tab_prefix
+fi

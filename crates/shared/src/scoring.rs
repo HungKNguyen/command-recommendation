@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 
+use crate::config::ScoringWeights;
 use crate::storage::Transition;
 use crate::types::{CommandCandidate, Recommendation};
 
@@ -18,20 +19,9 @@ pub struct ScoringContext {
     /// Markov transition data from the previous command (if any).
     /// Maps to_command -> transition count.
     pub markov_transitions: HashMap<String, u64>,
-    /// Weight for embedding similarity signal (configurable, 0.0 when SQLite backend).
-    pub embedding_weight: f64,
+    /// Configurable scoring weights.
+    pub weights: ScoringWeights,
 }
-
-// Scoring weights
-const REPO_WEIGHT: f64 = 3.0;
-const CWD_WEIGHT: f64 = 2.0;
-const RECENCY_WEIGHT: f64 = 1.5;
-const FREQUENCY_WEIGHT: f64 = 1.0;
-const FUZZY_MATCH_WEIGHT: f64 = 1.5;
-const MARKOV_WEIGHT: f64 = 2.5;
-
-// Recency decay: half-life in hours (score halves every 24 hours)
-const RECENCY_HALF_LIFE_HOURS: f64 = 24.0;
 
 /// Build a markov_transitions map from a list of Transition records.
 pub fn transitions_to_map(transitions: &[Transition]) -> HashMap<String, u64> {
@@ -47,23 +37,23 @@ pub fn transitions_to_map(transitions: &[Transition]) -> HashMap<String, u64> {
 /// - Same repo match (significant boost)
 /// - Same cwd match (medium boost)
 /// - Recency (exponential decay)
-/// - Frequency (how many times the command appears in results for this repo)
+/// - Frequency (backend-computed count of how many times this command was recorded)
 /// - Fuzzy text match against the query
 /// - Markov chain probability (if previous_command context is available)
 pub fn score_candidates(
     candidates: Vec<CommandCandidate>,
     context: &ScoringContext,
 ) -> Vec<Recommendation> {
-    // Count frequency: how many times each command text appears (proxy for frequency in repo)
-    let mut freq_map: HashMap<String, usize> = HashMap::new();
-    for c in &candidates {
-        *freq_map.entry(c.command.command.clone()).or_insert(0) += 1;
-    }
-    let max_freq = freq_map.values().copied().max().unwrap_or(1).max(1) as f64;
+    // Max frequency across candidates (from backend raw_scores), for normalization
+    let max_freq = candidates
+        .iter()
+        .filter_map(|c| c.raw_scores.get("frequency"))
+        .copied()
+        .fold(1.0_f64, f64::max);
 
     let mut recommendations: Vec<Recommendation> = candidates
         .into_iter()
-        .map(|c| score_single(c, context, &freq_map, max_freq))
+        .map(|c| score_single(c, context, max_freq))
         .collect();
 
     // Sort by combined score descending
@@ -76,10 +66,10 @@ pub fn score_candidates(
 fn score_single(
     candidate: CommandCandidate,
     context: &ScoringContext,
-    freq_map: &HashMap<String, usize>,
     max_freq: f64,
 ) -> Recommendation {
     let mut breakdown: HashMap<String, f64> = HashMap::new();
+    let w = &context.weights;
 
     // 1. Repo match: significant boost if command was run in the same repo
     let repo_score = if let (Some(ref current), Some(ref cmd_repo)) =
@@ -93,7 +83,7 @@ fn score_single(
     } else {
         0.0
     };
-    breakdown.insert("repo_match".to_string(), repo_score * REPO_WEIGHT);
+    breakdown.insert("repo_match".to_string(), repo_score * w.repo_weight);
 
     // 2. CWD match: medium boost if command was run in the same directory
     let cwd_score = if candidate.command.cwd == context.current_cwd {
@@ -101,21 +91,22 @@ fn score_single(
     } else {
         0.0
     };
-    breakdown.insert("cwd_match".to_string(), cwd_score * CWD_WEIGHT);
+    breakdown.insert("cwd_match".to_string(), cwd_score * w.cwd_weight);
 
     // 3. Recency: exponential decay based on time since command was run
     let hours_ago = (context.now - candidate.command.timestamp).num_seconds() as f64 / 3600.0;
-    let recency_score = (-(hours_ago.max(0.0)) * (2.0_f64.ln() / RECENCY_HALF_LIFE_HOURS)).exp();
-    breakdown.insert("recency".to_string(), recency_score * RECENCY_WEIGHT);
+    let half_life = w.recency_half_life_hours.max(0.01); // avoid division by zero
+    let recency_score = (-(hours_ago.max(0.0)) * (2.0_f64.ln() / half_life)).exp();
+    breakdown.insert("recency".to_string(), recency_score * w.recency_weight);
 
-    // 4. Frequency: normalized count of how often this command appears
-    let freq = *freq_map.get(&candidate.command.command).unwrap_or(&0) as f64;
+    // 4. Frequency: normalized count from backend (how many times this command was recorded)
+    let freq = candidate.raw_scores.get("frequency").copied().unwrap_or(1.0);
     let frequency_score = freq / max_freq;
-    breakdown.insert("frequency".to_string(), frequency_score * FREQUENCY_WEIGHT);
+    breakdown.insert("frequency".to_string(), frequency_score * w.frequency_weight);
 
     // 5. Fuzzy text match: simple similarity between query and command text
     let fuzzy_score = fuzzy_match_score(&context.query, &candidate.command.command);
-    breakdown.insert("fuzzy_match".to_string(), fuzzy_score * FUZZY_MATCH_WEIGHT);
+    breakdown.insert("fuzzy_match".to_string(), fuzzy_score * w.fuzzy_match_weight);
 
     // 6. Markov chain: boost commands that commonly follow the previous command
     let markov_score = if context.markov_transitions.is_empty() {
@@ -133,7 +124,7 @@ fn score_single(
             0.0
         }
     };
-    breakdown.insert("markov".to_string(), markov_score * MARKOV_WEIGHT);
+    breakdown.insert("markov".to_string(), markov_score * w.markov_weight);
 
     // 7. Embedding similarity: use raw backend score if available
     let embedding_score = candidate
@@ -143,7 +134,7 @@ fn score_single(
         .unwrap_or(0.0);
     breakdown.insert(
         "embedding_similarity".to_string(),
-        embedding_score * context.embedding_weight,
+        embedding_score * w.embedding_weight,
     );
 
     // Include raw backend scores in breakdown
@@ -203,6 +194,7 @@ fn fuzzy_match_score(query: &str, command: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ScoringWeights;
     use crate::types::Command;
     use chrono::{Duration, Utc};
 
@@ -234,7 +226,10 @@ mod tests {
             query: "cargo".to_string(),
             now: Utc::now(),
             markov_transitions: HashMap::new(),
-            embedding_weight: 0.0,
+            weights: ScoringWeights {
+                embedding_weight: 0.0,
+                ..ScoringWeights::default()
+            },
         }
     }
 
@@ -284,16 +279,13 @@ mod tests {
     #[test]
     fn test_frequency_boost() {
         let ctx = default_context();
-        // "cargo build" appears 3 times, "cargo test" appears once
-        let candidates = vec![
-            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0),
-            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 2, 1.0),
-            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 3, 1.0),
-            make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0),
-        ];
+        // Frequency now comes from backend raw_scores (GROUP BY count)
+        let mut build = make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0);
+        build.raw_scores.insert("frequency".to_string(), 3.0);
+        let mut test_cmd = make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0);
+        test_cmd.raw_scores.insert("frequency".to_string(), 1.0);
 
-        let results = score_candidates(candidates, &ctx);
-        // Find the cargo build and cargo test entries
+        let results = score_candidates(vec![build, test_cmd], &ctx);
         let build_freq = results
             .iter()
             .find(|r| r.command == "cargo build")
@@ -378,7 +370,7 @@ mod tests {
             query: "ls".to_string(),
             now: Utc::now(),
             markov_transitions: HashMap::new(),
-            embedding_weight: 0.0,
+            weights: ScoringWeights { embedding_weight: 0.0, ..ScoringWeights::default() },
         };
         let candidates = vec![make_candidate("ls -la", "/home/user", None, 0, 1.0)];
 
@@ -414,8 +406,8 @@ mod tests {
             .score_breakdown["markov"];
         assert!(test_markov > run_markov);
         // Verify the actual weighted values
-        assert!((test_markov - 0.8 * MARKOV_WEIGHT).abs() < 0.001);
-        assert!((run_markov - 0.2 * MARKOV_WEIGHT).abs() < 0.001);
+        assert!((test_markov - 0.8 * 2.5).abs() < 0.001);
+        assert!((run_markov - 0.2 * 2.5).abs() < 0.001);
     }
 
     #[test]
@@ -516,7 +508,7 @@ mod tests {
     #[test]
     fn test_embedding_similarity_with_weight() {
         let mut ctx = default_context();
-        ctx.embedding_weight = 2.0;
+        ctx.weights.embedding_weight = 2.0;
 
         let candidates = vec![
             make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.9),
@@ -550,7 +542,7 @@ mod tests {
     fn test_embedding_similarity_missing_from_raw_scores() {
         // When backend doesn't provide embedding_similarity (e.g., SQLite), it defaults to 0
         let mut ctx = default_context();
-        ctx.embedding_weight = 2.0;
+        ctx.weights.embedding_weight = 2.0;
 
         let candidates = vec![make_candidate(
             "cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0,
@@ -563,7 +555,7 @@ mod tests {
     #[test]
     fn test_embedding_similarity_contributes_to_total() {
         let mut ctx = default_context();
-        ctx.embedding_weight = 2.0;
+        ctx.weights.embedding_weight = 2.0;
 
         // Two identical candidates, one with embedding similarity, one without
         let candidates = vec![
@@ -572,7 +564,7 @@ mod tests {
 
         let results_with = score_candidates(candidates, &ctx);
 
-        ctx.embedding_weight = 0.0;
+        ctx.weights.embedding_weight = 0.0;
         let candidates = vec![
             make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.8),
         ];
@@ -586,7 +578,7 @@ mod tests {
     #[test]
     fn test_embedding_raw_score_preserved() {
         let mut ctx = default_context();
-        ctx.embedding_weight = 2.0;
+        ctx.weights.embedding_weight = 2.0;
 
         let candidates = vec![
             make_candidate_with_embedding("cargo build", "/my-repo/src", Some("/my-repo"), 1, 0.75),

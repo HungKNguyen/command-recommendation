@@ -9,7 +9,7 @@ pub mod sqlite_store;
 pub mod storage;
 pub mod types;
 
-pub use config::{BackendChoice, Config, ConfigError};
+pub use config::{BackendChoice, Config, ConfigError, FeatureToggles, RetentionConfig, ScoringWeights};
 pub use embedder::{Embedder, EmbedderError};
 #[cfg(feature = "neural-embeddings")]
 pub use embedder::{SentenceEmbedder, EMBEDDING_DIM};
