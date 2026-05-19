@@ -318,3 +318,26 @@
   - JSON escaping in shell: must handle backslash, double quote, newline, carriage return, tab at minimum
   - `$EPOCHREALTIME` is a zsh built-in for high-resolution timestamps
 ---
+
+## 2026-05-19 - US-017
+- Created bash plugin at `plugins/command-rec.bash` for command capture
+- Hooks into DEBUG trap (captures command text via `$BASH_COMMAND`) and PROMPT_COMMAND (captures exit code after execution)
+- Detects cwd via `pwd` and git repo via `git rev-parse --show-toplevel`
+- Generates UUID session ID on shell startup via `uuidgen` (with fallbacks)
+- Sends CaptureCommand JSON to daemon over UNIX socket (socat, perl, or python3 fallback)
+- Auto-starts daemon if socket is not available, with brief retry loop
+- Runs capture in subshell background (`( ... ) &`) to avoid blocking the prompt (< 5ms latency)
+- JSON escaping for command text, cwd, and repo to handle special characters
+- DEBUG trap filters out PROMPT_COMMAND and internal functions to avoid capturing non-user commands
+- Preserves existing DEBUG trap and PROMPT_COMMAND if present
+- Passes `bash -n` syntax check and `shellcheck -s bash` with zero warnings
+- 97 tests passing (unchanged), typecheck passes
+- Files changed: plugins/command-rec.bash (new), prd.json
+- **Learnings for future iterations:**
+  - Bash DEBUG trap fires for every command including PROMPT_COMMAND; must filter with `$BASH_COMMAND == "$PROMPT_COMMAND"` check
+  - Bash `${var,,}` for lowercase is bash 4+ only; acceptable since bash 3.x is legacy
+  - Bash lacks zsh's `preexec_functions` array; DEBUG trap + PROMPT_COMMAND is the standard pattern
+  - Subshell `( ... ) &` is preferred over `{ ... } &` in bash for background capture to avoid variable leakage
+  - python3 is a viable UNIX socket fallback for bash (no zsocket equivalent)
+  - Preserving existing traps: use `trap -p DEBUG` to capture current trap before overriding
+---

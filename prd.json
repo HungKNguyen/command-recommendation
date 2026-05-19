@@ -283,7 +283,7 @@
         "Typecheck passes (shellcheck for shell scripts)"
       ],
       "priority": 17,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {
