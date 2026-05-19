@@ -466,6 +466,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_transition_count_increments() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Record the same transition 10 times
+        for _ in 0..10 {
+            store
+                .record_transition("/repo", "git status", "git add .")
+                .await
+                .unwrap();
+        }
+
+        let transitions = store.get_transitions("/repo", "git status").await.unwrap();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].count, 10);
+    }
+
+    #[tokio::test]
+    async fn test_transitions_repo_isolation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store.record_transition("/repo-a", "make", "make test").await.unwrap();
+        store.record_transition("/repo-b", "make", "make deploy").await.unwrap();
+
+        let t_a = store.get_transitions("/repo-a", "make").await.unwrap();
+        assert_eq!(t_a.len(), 1);
+        assert_eq!(t_a[0].to_command, "make test");
+
+        let t_b = store.get_transitions("/repo-b", "make").await.unwrap();
+        assert_eq!(t_b.len(), 1);
+        assert_eq!(t_b[0].to_command, "make deploy");
+    }
+
+    #[tokio::test]
+    async fn test_transitions_multiple_targets_ordered_by_count() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // "git status" -> "git add" 5x, "git diff" 3x, "git stash" 1x
+        for _ in 0..5 {
+            store.record_transition("/repo", "git status", "git add").await.unwrap();
+        }
+        for _ in 0..3 {
+            store.record_transition("/repo", "git status", "git diff").await.unwrap();
+        }
+        store.record_transition("/repo", "git status", "git stash").await.unwrap();
+
+        let transitions = store.get_transitions("/repo", "git status").await.unwrap();
+        assert_eq!(transitions.len(), 3);
+        // Ordered by count DESC
+        assert_eq!(transitions[0].to_command, "git add");
+        assert_eq!(transitions[0].count, 5);
+        assert_eq!(transitions[1].to_command, "git diff");
+        assert_eq!(transitions[1].count, 3);
+        assert_eq!(transitions[2].to_command, "git stash");
+        assert_eq!(transitions[2].count, 1);
+    }
+
+    #[tokio::test]
     async fn test_fts5_search_returns_ranked_results() {
         let store = SqliteStore::open_in_memory().unwrap();
 

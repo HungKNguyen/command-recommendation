@@ -1182,6 +1182,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_transition_count_increments_via_daemon() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Run the same sequence 5 times: "cargo build" -> "cargo test"
+        for _ in 0..5 {
+            send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-1", Some("/repo"))).await;
+            send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo"))).await;
+        }
+
+        // Verify count was incremented to 5
+        let transitions = store.get_transitions("/repo", "cargo build").await.unwrap();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].to_command, "cargo test");
+        assert_eq!(transitions[0].count, 5);
+
+        // "cargo test" -> "cargo build" should also have count 4 (happens 4 times in the loop)
+        let transitions2 = store.get_transitions("/repo", "cargo test").await.unwrap();
+        assert_eq!(transitions2.len(), 1);
+        assert_eq!(transitions2[0].to_command, "cargo build");
+        assert_eq!(transitions2[0].count, 4);
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_transitions_are_repo_scoped() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // In repo-a: "make" -> "make test"
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("make", "sess-1", Some("/repo-a"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("make test", "sess-1", Some("/repo-a"))).await;
+
+        // In repo-b: "make" -> "make deploy"
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("make", "sess-2", Some("/repo-b"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("make deploy", "sess-2", Some("/repo-b"))).await;
+
+        // repo-a should only have "make" -> "make test"
+        let t_a = store.get_transitions("/repo-a", "make").await.unwrap();
+        assert_eq!(t_a.len(), 1);
+        assert_eq!(t_a[0].to_command, "make test");
+
+        // repo-b should only have "make" -> "make deploy"
+        let t_b = store.get_transitions("/repo-b", "make").await.unwrap();
+        assert_eq!(t_b.len(), 1);
+        assert_eq!(t_b[0].to_command, "make deploy");
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_predict_next_without_repo() {
         let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
 

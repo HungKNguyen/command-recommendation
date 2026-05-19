@@ -241,3 +241,20 @@
   - Session tracking was mostly implemented across US-007/008/009; US-012 formalizes the UUID utility and validation
   - `generate_session_id()` is the function shell plugins should call on startup
 ---
+
+## 2026-05-19 - US-013
+- Markov chain transition tracking was already fully implemented across US-003 (SQLite transitions table), US-005 (MongoDB transitions collection), and US-009 (daemon capture handler with session tracker)
+- Core flow: CaptureCommand -> check session tracker for previous command -> record_transition(repo, prev, current) -> upsert count
+- Added 5 new tests verifying Markov-specific behavior:
+  - `test_transition_count_increments` (SQLite): verifies upsert increments count correctly over 10 repeats
+  - `test_transitions_repo_isolation` (SQLite): verifies different repos have isolated transition tables
+  - `test_transitions_multiple_targets_ordered_by_count` (SQLite): verifies ordering by count DESC with 3 targets
+  - `test_transition_count_increments_via_daemon` (daemon): end-to-end count incrementing through IPC
+  - `test_transitions_are_repo_scoped` (daemon): end-to-end repo isolation through IPC
+- 86 tests passing (26 daemon + 60 shared), typecheck passes
+- Files changed: crates/shared/src/sqlite_store.rs, crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - Markov chain tracking was a cross-cutting feature built incrementally: schema (US-003), MongoDB (US-005), capture wiring (US-009), session isolation (US-012)
+  - Transition count incrementing is tested both at storage layer and through full daemon IPC round-trip
+  - Repo scoping uses empty string ("") when no repo is present, which works with both SQLite and MongoDB backends
+---
