@@ -49,6 +49,13 @@
 - Fish plugins use `--on-event fish_preexec` / `--on-event fish_postexec` for command hooks (no trap mechanism)
 - Fish backgrounding: functions can be called with `&` directly; `disown` suppresses job notifications
 - Fish string manipulation: use `string replace`, `string trim`, `string lower`, `string match` (no parameter expansion like bash/zsh)
+- Import module in `crates/shared/src/import.rs`: parsers for zsh/bash/fish history formats + `import_commands()` for store insertion
+- CLI subcommands added in daemon `Commands` enum with `#[derive(Subcommand)]`; handler functions follow `handle_<name>(&config)` pattern
+- `Recommendation` struct has optional `repo` and `timestamp` fields (serde skip_serializing_if + default) for overlay display
+- Overlay widget pattern: `_command_rec_query()` for bidirectional IPC, `_command_rec_parse_search_response()` for JSON parsing via python3/perl
+- ZLE widget uses alternate screen (`\e[?1049h/l`), `read -k 1` for single-char input, escape sequence handling for arrow keys
+- Keybinding config: read from config.toml via grep/sed, convert "ctrl-x" -> "^X" for zsh `bindkey`
+- shellcheck disable comments needed for zsh-specific syntax: `${(@s/.../)var}` (SC2296), `${(U)var}` (SC2296), LBUFFER/RBUFFER (SC2034)
 
 ---
 
@@ -366,4 +373,46 @@
   - `command -q` is fish's equivalent of `command -v ... >/dev/null 2>&1`
   - Fish `set -g` for global variables, `set -l` for local - no `local` keyword
   - `disown` in fish suppresses background job notifications
+---
+
+## 2026-05-19 - US-019
+- Created `import` module in `crates/shared/src/import.rs` with parsers for zsh, bash, and fish history formats
+- CLI command `command-rec import [--shell zsh|bash|fish|auto]` added to daemon
+- Zsh parser handles extended format (`: timestamp:duration;command`) and plain format, including multi-line commands
+- Bash parser handles plain format and HISTTIMEFORMAT timestamps (`#1234567890`)
+- Fish parser handles YAML-like format (`- cmd: ...` / `  when: ...`)
+- Auto-detect mode checks `~/.zsh_history`, `~/.bash_history`, and `~/.local/share/fish/fish_history`
+- Import stores commands with empty cwd, no repo, exit_code 0, synthetic session ID (`import-<uuid>`)
+- Dedup via `HashSet<(command_text, timestamp_rfc3339)>` for idempotent re-imports
+- 10 new tests (82 shared + 26 daemon = 108 total), all passing, typecheck passes
+- Files changed: crates/shared/src/import.rs (new), crates/shared/src/lib.rs, crates/daemon/src/main.rs, crates/daemon/Cargo.toml, Cargo.lock, prd.json
+- **Learnings for future iterations:**
+  - Zsh extended history: `: timestamp:duration;command` - blank lines between entries should NOT be treated as multi-line continuations
+  - Bash HISTTIMEFORMAT writes `#epoch_seconds` lines before each command
+  - Fish history is YAML-like with `- cmd:` and `  when:` fields
+  - Doc comment code blocks with non-Rust content must use ` ```text ` to avoid doctest compilation
+  - `MongoDbStore::connect` takes two args: connection_string and database_name
+  - `chrono::TimeZone::timestamp_opt` replaces deprecated `timestamp` for constructing DateTime from epoch seconds
+---
+
+## 2026-05-19 - US-020
+- Added Ctrl-G overlay ZLE widget to the zsh plugin for interactive fuzzy search of command history
+- Added `_command_rec_query()` for bidirectional IPC (socat, zsocket, perl fallbacks)
+- Added `_command_rec_parse_search_response()` for JSON parsing via python3 (perl fallback)
+- Overlay uses alternate screen buffer with ANSI escape codes for fullscreen display
+- Interactive input: type to filter, up/down arrows to navigate, Enter to select, Escape to cancel
+- Each result row shows: command text, repo name (if different from current), relative timestamp
+- Enter inserts selected command into the prompt via ZLE LBUFFER
+- Keybinding configurable via config.toml `keybinding` field (default: ctrl-g)
+- Added `repo` (Option<String>) and `timestamp` (Option<String>) fields to `Recommendation` struct for overlay display metadata
+- Updated scoring engine to populate repo/timestamp from CommandCandidate
+- All 108 tests passing (26 daemon + 82 shared), shellcheck clean, zsh -n passes, typecheck passes
+- Files changed: crates/shared/src/types.rs, crates/shared/src/scoring.rs, crates/shared/src/ipc.rs, crates/daemon/src/main.rs, plugins/command-rec.zsh, prd.json
+- **Learnings for future iterations:**
+  - ZLE widgets can use `read -k 1 </dev/tty` for interactive input; terminal manipulation via ANSI escapes works within widgets
+  - Alternate screen buffer (`\e[?1049h/l`) preserves terminal content cleanly
+  - Escape sequence detection: read first char, then `read -t 0.05` for next chars to distinguish plain Escape from arrow keys
+  - `Recommendation` optional fields with `#[serde(skip_serializing_if = "Option::is_none", default)]` maintain backward compatibility
+  - shellcheck `-s bash` doesn't understand zsh `${(@s/.../)var}` or `${(U)var}` - use `# shellcheck disable=SC2296` comments
+  - `local` in bare `{}` blocks is invalid per shellcheck; wrap initialization code in a named function instead
 ---
