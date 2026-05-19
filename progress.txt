@@ -43,6 +43,9 @@
 - Scoring weights: repo=3.0, cwd=2.0, markov=2.5, recency=1.5, frequency=1.0, fuzzy_match=1.5
 - `transitions_to_map()` converts `Vec<Transition>` to `HashMap<String, u64>` for scoring
 - `HistoryStore::search_commands` returns `Vec<CommandCandidate>` (not `Vec<Recommendation>`)
+- Shell plugins live in `plugins/` directory: `command-rec.zsh`, `command-rec.bash`, `command-rec.fish`
+- Shell plugin validation: `shellcheck -s bash` for bash/zsh scripts, `zsh -n` for zsh syntax, `fish --no-execute` for fish
+- UNIX socket communication from shell: prefer socat, fallback to shell-native (zsocket/bash /dev/tcp) or perl
 
 ---
 
@@ -292,4 +295,26 @@
   - Configurable weights need to flow through the entire call chain: Config -> daemon spawn -> handle_connection -> process_request -> handler -> ScoringContext
   - Using `raw_scores.get("key").copied().unwrap_or(0.0)` is the clean pattern for optional backend scores
   - All test `Config` and `ScoringContext` constructions must be updated when adding new fields (no `..Default::default()` used)
+---
+
+## 2026-05-19 - US-016
+- Created zsh plugin at `plugins/command-rec.zsh` for command capture
+- Hooks into `preexec` (captures command text) and `precmd` (captures exit code after execution)
+- Detects cwd via `$PWD` and git repo via `git rev-parse --show-toplevel`
+- Generates UUID session ID on shell startup via `uuidgen` (with fallbacks)
+- Sends CaptureCommand JSON to daemon over UNIX socket (socat, zsh zsocket, or perl fallback)
+- Auto-starts daemon if socket is not available, with brief retry loop
+- Runs capture in background (`& disown`) to avoid blocking the prompt (< 5ms latency)
+- JSON escaping for command text, cwd, and repo to handle special characters
+- RFC3339 timestamp generation with `gdate` (macOS) and `date` fallbacks
+- Passes `zsh -n` syntax check and `shellcheck -s bash` with zero warnings
+- 97 tests passing (unchanged), typecheck passes
+- Files changed: plugins/command-rec.zsh (new), prd.json
+- **Learnings for future iterations:**
+  - shellcheck does not support zsh natively; use `-s bash` for linting + `zsh -n` for syntax validation
+  - `&!` is zsh-only for backgrounding without job notification; `& disown` is more portable and shellcheck-friendly
+  - zsh `preexec_functions` and `precmd_functions` arrays allow multiple hooks to coexist without overriding
+  - UNIX socket communication from shell: socat is most reliable, zsh zsocket module is built-in fallback, perl is last resort
+  - JSON escaping in shell: must handle backslash, double quote, newline, carriage return, tab at minimum
+  - `$EPOCHREALTIME` is a zsh built-in for high-resolution timestamps
 ---
