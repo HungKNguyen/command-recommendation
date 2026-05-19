@@ -1,0 +1,53 @@
+use crate::types::{Command, Recommendation, SearchQuery};
+use async_trait::async_trait;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Database(String),
+    #[error("connection error: {0}")]
+    Connection(String),
+}
+
+/// Transition record representing a from_command -> to_command pair with a count.
+#[derive(Debug, Clone)]
+pub struct Transition {
+    /// The command that was executed before.
+    pub from_command: String,
+    /// The command that followed.
+    pub to_command: String,
+    /// Number of times this transition has been observed.
+    pub count: u64,
+}
+
+/// Trait defining the storage interface for command history backends.
+///
+/// Both SQLite and MongoDB backends implement this trait so the daemon
+/// can work with either backend interchangeably.
+#[async_trait]
+pub trait HistoryStore: Send + Sync {
+    /// Save a captured command to the store.
+    async fn save_command(&self, command: &Command) -> Result<(), StorageError>;
+
+    /// Search for commands matching the given query.
+    async fn search_commands(&self, query: &SearchQuery) -> Result<Vec<Recommendation>, StorageError>;
+
+    /// Get all commands for a given session, ordered by timestamp.
+    async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError>;
+
+    /// Record a transition from one command to another within a repo.
+    async fn record_transition(
+        &self,
+        repo: &str,
+        from_command: &str,
+        to_command: &str,
+    ) -> Result<(), StorageError>;
+
+    /// Get all known transitions from a given command in a repo.
+    async fn get_transitions(
+        &self,
+        repo: &str,
+        from_command: &str,
+    ) -> Result<Vec<Transition>, StorageError>;
+}
