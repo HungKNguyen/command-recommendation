@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mongodb::bson::{self, doc, Document};
+use mongodb::bson::{self, doc, Bson, Document};
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Collection, IndexModel};
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::embedder;
 use crate::storage::{HistoryStore, StorageError, Transition};
 use crate::types::{Command, Recommendation, SearchQuery};
 
@@ -101,6 +102,9 @@ impl MongoDbStore {
 }
 
 fn command_to_doc(command: &Command) -> Document {
+    let embedding = embedder::embed_text(&command.command);
+    let embedding_bson: Vec<Bson> = embedding.into_iter().map(Bson::Double).collect();
+
     doc! {
         "command": &command.command,
         "cwd": &command.cwd,
@@ -108,6 +112,7 @@ fn command_to_doc(command: &Command) -> Document {
         "timestamp": bson::DateTime::from_millis(command.timestamp.timestamp_millis()),
         "exit_code": command.exit_code,
         "session_id": &command.session_id,
+        "embedding": embedding_bson,
     }
 }
 
@@ -132,15 +137,72 @@ fn doc_to_command(doc: &Document) -> Result<Command, StorageError> {
     })
 }
 
-#[async_trait]
-impl HistoryStore for MongoDbStore {
-    async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
-        let doc = command_to_doc(command);
-        self.commands.insert_one(doc).await.map_err(map_db_err)?;
-        Ok(())
+impl MongoDbStore {
+    /// Search using Atlas Vector Search on the embedding field.
+    ///
+    /// Requires a pre-configured Atlas Vector Search index named "embedding_index"
+    /// on the `embedding` field of the commands collection.
+    async fn vector_search(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<Vec<Recommendation>, StorageError> {
+        use futures_util::StreamExt;
+
+        let query_embedding = embedder::embed_text(&query.query);
+        let query_embedding_bson: Vec<Bson> =
+            query_embedding.into_iter().map(Bson::Double).collect();
+
+        let mut vector_search_doc = doc! {
+            "index": "embedding_index",
+            "path": "embedding",
+            "queryVector": query_embedding_bson,
+            "numCandidates": (query.limit as i64) * 10,
+            "limit": query.limit as i64,
+        };
+
+        // Add filter for repo/cwd if provided
+        let mut filter = Document::new();
+        if let Some(ref repo) = query.repo_filter {
+            filter.insert("repo", repo);
+        }
+        if let Some(ref cwd) = query.cwd_filter {
+            filter.insert("cwd", cwd);
+        }
+        if !filter.is_empty() {
+            vector_search_doc.insert("filter", filter);
+        }
+
+        let pipeline = vec![
+            doc! { "$vectorSearch": vector_search_doc },
+            doc! { "$addFields": {
+                "vector_score": { "$meta": "vectorSearchScore" }
+            }},
+            doc! { "$limit": query.limit as i64 },
+        ];
+
+        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let vector_score = doc.get_f64("vector_score").unwrap_or(0.0);
+
+            let mut score_breakdown = std::collections::HashMap::new();
+            score_breakdown.insert("embedding_similarity".to_string(), vector_score);
+
+            results.push(Recommendation {
+                command,
+                score: vector_score,
+                score_breakdown,
+            });
+        }
+
+        Ok(results)
     }
 
-    async fn search_commands(
+    /// Fallback text search using MongoDB $text index.
+    async fn text_search(
         &self,
         query: &SearchQuery,
     ) -> Result<Vec<Recommendation>, StorageError> {
@@ -183,6 +245,29 @@ impl HistoryStore for MongoDbStore {
         }
 
         Ok(results)
+    }
+}
+
+#[async_trait]
+impl HistoryStore for MongoDbStore {
+    async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
+        let doc = command_to_doc(command);
+        self.commands.insert_one(doc).await.map_err(map_db_err)?;
+        Ok(())
+    }
+
+    async fn search_commands(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<Vec<Recommendation>, StorageError> {
+        // Try vector search first, fall back to text search if unavailable
+        match self.vector_search(query).await {
+            Ok(results) => Ok(results),
+            Err(e) => {
+                warn!("Vector search unavailable, falling back to text search: {e}");
+                self.text_search(query).await
+            }
+        }
     }
 
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
@@ -296,6 +381,39 @@ mod tests {
         assert_eq!(doc.get_i32("exit_code").unwrap(), 0);
         assert_eq!(doc.get_str("session_id").unwrap(), "s1");
         assert!(doc.get_datetime("timestamp").is_ok());
+    }
+
+    #[test]
+    fn test_command_to_doc_includes_embedding() {
+        let cmd = make_command("cargo build", "/project", Some("/project"), "s1");
+        let doc = command_to_doc(&cmd);
+
+        let embedding = doc.get_array("embedding").expect("embedding field should exist");
+        assert_eq!(
+            embedding.len(),
+            crate::embedder::EMBEDDING_DIM,
+            "embedding should have {} dimensions",
+            crate::embedder::EMBEDDING_DIM
+        );
+
+        // Each element should be a Double
+        for elem in embedding {
+            assert!(
+                matches!(elem, Bson::Double(_)),
+                "embedding elements should be f64"
+            );
+        }
+    }
+
+    #[test]
+    fn test_command_to_doc_embedding_is_deterministic() {
+        let cmd = make_command("git push origin main", "/project", Some("/project"), "s1");
+        let doc1 = command_to_doc(&cmd);
+        let doc2 = command_to_doc(&cmd);
+
+        let emb1 = doc1.get_array("embedding").unwrap();
+        let emb2 = doc2.get_array("embedding").unwrap();
+        assert_eq!(emb1, emb2);
     }
 
     #[test]

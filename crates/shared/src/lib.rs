@@ -1,4 +1,5 @@
 pub mod config;
+pub mod embedder;
 pub mod mongodb_store;
 pub mod sqlite_store;
 pub mod storage;
