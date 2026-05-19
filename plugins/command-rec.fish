@@ -170,3 +170,350 @@ function _command_rec_postexec --on-event fish_postexec
     _command_rec_capture "$cmd" "$exit_code" &
     disown 2>/dev/null
 end
+
+# ---------------------------------------------------------------------------
+# Ctrl-G overlay: interactive fuzzy search of command history
+# ---------------------------------------------------------------------------
+
+# Send a query to daemon and return the response (synchronous, bidirectional).
+function _command_rec_query
+    set -l json "$argv[1]"
+
+    if command -q socat
+        printf '%s\n' "$json" | socat -t 2 - UNIX-CONNECT:"$COMMAND_REC_SOCKET" 2>/dev/null
+        return $status
+    end
+
+    if command -q perl
+        printf '%s\n' "$json" | perl -e '
+            use IO::Socket::UNIX;
+            my $sock = IO::Socket::UNIX->new(
+                Type => SOCK_STREAM,
+                Peer => $ARGV[0],
+            ) or exit 1;
+            while (<STDIN>) { print $sock $_; }
+            $sock->shutdown(1);
+            my $resp = <$sock>;
+            print $resp;
+            $sock->close();
+        ' "$COMMAND_REC_SOCKET" 2>/dev/null
+        return $status
+    end
+
+    if command -q python3
+        printf '%s\n' "$json" | python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(sys.argv[1])
+    s.sendall(sys.stdin.readline().encode())
+    s.shutdown(socket.SHUT_WR)
+    resp = s.recv(65536)
+    sys.stdout.buffer.write(resp)
+    s.close()
+except Exception:
+    sys.exit(1)
+" "$COMMAND_REC_SOCKET" 2>/dev/null
+        return $status
+    end
+
+    return 1
+end
+
+# Parse SearchResponse JSON into tab-separated lines:
+#   command<TAB>score<TAB>repo<TAB>relative_time
+function _command_rec_parse_search_response
+    set -l response "$argv[1]"
+
+    if command -q python3
+        python3 -c '
+import json, sys
+from datetime import datetime, timezone
+try:
+    data = json.loads(sys.argv[1])
+    if data.get("type") != "SearchResponse":
+        sys.exit(0)
+    now = datetime.now(timezone.utc)
+    for rec in data.get("recommendations", []):
+        cmd = rec.get("command", "")
+        score = rec.get("score", 0)
+        repo = rec.get("repo") or ""
+        ts = rec.get("timestamp") or ""
+        rel = ""
+        if ts:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                secs = int((now - dt).total_seconds())
+                if secs < 0:
+                    rel = "just now"
+                elif secs < 60:
+                    rel = "just now"
+                elif secs < 3600:
+                    rel = str(secs // 60) + "m ago"
+                elif secs < 86400:
+                    rel = str(secs // 3600) + "h ago"
+                else:
+                    rel = str(secs // 86400) + "d ago"
+            except Exception:
+                pass
+        print(cmd + "\t" + str(round(score, 1)) + "\t" + repo + "\t" + rel)
+except Exception:
+    pass
+' "$response" 2>/dev/null
+        return $status
+    end
+
+    if command -q perl
+        perl -e '
+            use JSON::PP;
+            eval {
+                my $data = decode_json($ARGV[0]);
+                return unless ($data->{type} // "") eq "SearchResponse";
+                for my $rec (@{$data->{recommendations} // []}) {
+                    my $cmd = $rec->{command} // "";
+                    my $score = sprintf("%.1f", $rec->{score} // 0);
+                    print "$cmd\t$score\t\t\n";
+                }
+            };
+        ' "$response" 2>/dev/null
+        return $status
+    end
+
+    return 1
+end
+
+# Fetch search results from the daemon.
+# Sets global arrays: _crec_fish_cmds, _crec_fish_repos, _crec_fish_times, _crec_fish_count
+function _command_rec_overlay_fetch
+    set -l q "$argv[1]"
+    set -g _crec_fish_cmds
+    set -g _crec_fish_repos
+    set -g _crec_fish_times
+    set -g _crec_fish_count 0
+
+    set -l cwd (pwd)
+    set -l repo (_command_rec_git_repo)
+
+    set -l escaped_q (_command_rec_json_escape "$q")
+    set -l escaped_cwd (_command_rec_json_escape "$cwd")
+
+    set -l repo_json "null"
+    if test -n "$repo"
+        set -l escaped_repo (_command_rec_json_escape "$repo")
+        set repo_json "\"$escaped_repo\""
+    end
+
+    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":20}"
+
+    set -l response (_command_rec_query "$request")
+    test -z "$response"; and return
+
+    set -l parsed (_command_rec_parse_search_response "$response")
+    test -z "$parsed"; and return
+
+    for line in $parsed
+        test -z "$line"; and continue
+        # Split on tab
+        set -l parts (string split \t -- "$line")
+        set -a _crec_fish_cmds "$parts[1]"
+        if test (count $parts) -ge 3
+            set -a _crec_fish_repos "$parts[3]"
+        else
+            set -a _crec_fish_repos ""
+        end
+        if test (count $parts) -ge 4
+            set -a _crec_fish_times "$parts[4]"
+        else
+            set -a _crec_fish_times ""
+        end
+        set -g _crec_fish_count (math "$_crec_fish_count + 1")
+    end
+end
+
+# Render the overlay to the alternate screen buffer.
+function _command_rec_overlay_render
+    set -l query "$argv[1]"
+    set -l selected "$argv[2]"
+    set -l term_lines $LINES
+    test -z "$term_lines"; and set term_lines 24
+    set -l term_cols $COLUMNS
+    test -z "$term_cols"; and set term_cols 80
+
+    set -l current_repo (_command_rec_git_repo)
+
+    # Clear screen, cursor to top
+    printf '\e[2J\e[H' >/dev/tty
+
+    # Header
+    printf '\e[1;36m command-rec \e[0;2m  Type to search | \xe2\x86\x91\xe2\x86\x93 navigate | Enter select | Esc cancel\e[0m\n' >/dev/tty
+    printf '\e[36m> \e[0m%s\e[K\n' "$query" >/dev/tty
+
+    # Divider
+    printf '\e[2m' >/dev/tty
+    for _i in (seq $term_cols)
+        printf '\xe2\x94\x80' >/dev/tty
+    end
+    printf '\e[0m\n' >/dev/tty
+
+    if test "$_crec_fish_count" -eq 0
+        printf '\e[2m  No results\e[0m\n' >/dev/tty
+        return
+    end
+
+    set -l max_display (math "$term_lines - 6")
+    test "$max_display" -lt 3; and set max_display 3
+
+    set -l idx 1
+    while test "$idx" -le "$_crec_fish_count"; and test "$idx" -le "$max_display"
+        set -l cmd "$_crec_fish_cmds[$idx]"
+        set -l repo_val "$_crec_fish_repos[$idx]"
+        set -l ts "$_crec_fish_times[$idx]"
+
+        # Build metadata suffix
+        set -l meta ""
+        if test -n "$repo_val"; and test "$repo_val" != "$current_repo"
+            set -l repo_name (string replace -r '.*/' '' -- "$repo_val")
+            set meta "$meta \e[33m[$repo_name]\e[0m"
+        end
+        if test -n "$ts"
+            set meta "$meta \e[2m$ts\e[0m"
+        end
+
+        # Truncate command if too long
+        set -l max_cmd_len (math "$term_cols - 30")
+        test "$max_cmd_len" -lt 20; and set max_cmd_len 20
+        if test (string length -- "$cmd") -gt "$max_cmd_len"
+            set cmd (string sub -l (math "$max_cmd_len - 3") -- "$cmd")"..."
+        end
+
+        # selected is 0-based, idx is 1-based
+        if test (math "$idx - 1") -eq "$selected"
+            printf '\e[7m  %s  \e[0m%b\n' "$cmd" "$meta" >/dev/tty
+        else
+            printf '  %s  %b\n' "$cmd" "$meta" >/dev/tty
+        end
+
+        set idx (math "$idx + 1")
+    end
+
+    # Footer
+    printf '\n\e[2m  %d result(s)\e[0m\n' "$_crec_fish_count" >/dev/tty
+end
+
+# The function that opens the Ctrl-G overlay.
+function _command_rec_overlay
+    _command_rec_ensure_daemon; or return
+
+    set -l query ""
+    set -l selected 0
+    set -l result_cmd ""
+
+    # Save terminal state
+    set -l saved_stty (stty -g 2>/dev/null)
+
+    # Switch to alternate screen, hide cursor
+    printf '\e[?1049h\e[?25l' >/dev/tty
+
+    # Initial search (empty query returns recent/frequent commands)
+    _command_rec_overlay_fetch ""
+    _command_rec_overlay_render "$query" "$selected"
+
+    # Input loop
+    while true
+        # Read a single character (fish read -n 1 reads one char from /dev/tty in key-binding context)
+        set -l char ""
+        if not read -n 1 char </dev/tty
+            # EOF or error
+            break
+        end
+
+        # Check for escape sequences
+        if test "$char" = \e
+            # Try to read next char with short timeout for escape sequences
+            set -l char2 ""
+            if read -n 1 -t 0.05 char2 </dev/tty 2>/dev/null
+                if test "$char2" = "["
+                    set -l char3 ""
+                    read -n 1 char3 </dev/tty 2>/dev/null
+                    switch "$char3"
+                        case A
+                            test "$selected" -gt 0; and set selected (math "$selected - 1")
+                        case B
+                            test "$selected" -lt (math "$_crec_fish_count - 1"); and set selected (math "$selected + 1")
+                    end
+                end
+            else
+                # Plain Escape - cancel
+                break
+            end
+        else if test "$char" = ""
+            # Enter key (empty read result)
+            if test "$_crec_fish_count" -gt 0; and test "$selected" -lt "$_crec_fish_count"
+                set result_cmd "$_crec_fish_cmds[(math $selected + 1)]"
+            end
+            break
+        else if test "$char" = \x7f; or test "$char" = \b
+            # Backspace
+            if test -n "$query"
+                set query (string sub -l (math (string length -- "$query") - 1) -- "$query")
+                set selected 0
+                _command_rec_overlay_fetch "$query"
+            end
+        else if test "$char" = \x03
+            # Ctrl-C
+            break
+        else if string match -qr '[[:print:]]' -- "$char"
+            # Printable character
+            set query "$query$char"
+            set selected 0
+            _command_rec_overlay_fetch "$query"
+        end
+
+        _command_rec_overlay_render "$query" "$selected"
+    end
+
+    # Restore stty
+    test -n "$saved_stty"; and stty "$saved_stty" 2>/dev/null
+
+    # Restore: show cursor, leave alternate screen
+    printf '\e[?25h\e[?1049l' >/dev/tty
+
+    # Insert selected command into the command line
+    if test -n "$result_cmd"
+        commandline -r -- "$result_cmd"
+    end
+end
+
+# Read keybinding from config.toml if available, otherwise use default.
+function _command_rec_load_keybinding
+    set -l config_file "$HOME/.config/command-rec/config.toml"
+    if set -q XDG_CONFIG_HOME
+        set config_file "$XDG_CONFIG_HOME/command-rec/config.toml"
+    end
+    set -l kb "ctrl-g"
+    if test -f "$config_file"
+        set -l parsed (grep -E '^\s*keybinding\s*=' "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*"//;s/".*//')
+        test -n "$parsed"; and set kb "$parsed"
+    end
+    echo "$kb"
+end
+
+# Convert a keybinding string like "ctrl-g" to a fish key sequence like "\cg".
+function _command_rec_parse_keybinding_fish
+    set -l kb (string lower -- "$argv[1]")
+    switch "$kb"
+        case 'ctrl-?'
+            set -l letter (string sub -s 6 -- "$kb")
+            printf '\\c%s' "$letter"
+        case '*'
+            printf '%s' "$argv[1]"
+    end
+end
+
+# Bind the overlay function to the configured keybinding.
+function _command_rec_bind_overlay
+    set -l kb (_command_rec_load_keybinding)
+    set -l fish_key (_command_rec_parse_keybinding_fish "$kb")
+    bind "$fish_key" _command_rec_overlay
+end
+_command_rec_bind_overlay

@@ -58,6 +58,8 @@
 - shellcheck disable comments needed for zsh-specific syntax: `${(@s/.../)var}` (SC2296), `${(U)var}` (SC2296), LBUFFER/RBUFFER (SC2034)
 - Bash overlay uses `bind -x` + `READLINE_LINE`/`READLINE_POINT` (vs zsh ZLE + `LBUFFER`/`RBUFFER`)
 - Bash readline keybinding format: `\C-g` (vs zsh `^G`); use `bind -x '"key": func'`
+- Fish overlay uses `bind` + `commandline -r` for command line insertion; keybinding format: `\cg`
+- Fish arrays are 1-indexed; use `(math $idx + 1)` to convert from 0-based selection to array index
 
 ---
 
@@ -437,4 +439,28 @@
   - Bash `read -s -n 1` is equivalent to zsh `read -k 1` for single-char input
   - Bash arrays are 0-indexed (unlike zsh which is 1-indexed by default)
   - Bash readline keybinding format: `\C-g` (not `^G` like zsh bindkey)
+---
+
+## 2026-05-19 - US-022
+- Added Ctrl-G overlay to fish plugin with same UI and behavior as zsh/bash versions
+- Bidirectional IPC via `_command_rec_query()` (socat, perl, python3 fallbacks)
+- JSON parsing via `_command_rec_parse_search_response()` (python3, perl fallbacks)
+- Overlay uses alternate screen buffer with ANSI escape codes for fullscreen display
+- Interactive input: type to filter, up/down arrows to navigate, Enter to select, Escape to cancel
+- Each result row shows: command text, repo name (if different from current), relative timestamp
+- Enter inserts selected command into command line via `commandline -r`
+- Keybinding configurable via config.toml; converts "ctrl-g" to fish `\cg` format
+- Bound via fish `bind` command
+- Fish arrays are 1-indexed; selected index (0-based) mapped with `(math $selected + 1)` for array access
+- All 108 tests passing (26 daemon + 82 shared), typecheck passes
+- fish --no-execute not available locally (fish not installed); syntax follows fish conventions
+- Files changed: plugins/command-rec.fish, prd.json
+- **Learnings for future iterations:**
+  - Fish `commandline -r` replaces the current command line buffer (equivalent to bash `READLINE_LINE` / zsh `LBUFFER`)
+  - Fish `read -n 1` reads a single character; `-t 0.05` for timeout reads (fish 3.0+)
+  - Fish arrays are 1-indexed (like zsh), so 0-based selection index needs `(math $idx + 1)` for access
+  - Fish keybinding format: `\cg` for Ctrl-G (vs bash `\C-g` or zsh `^G`)
+  - Fish `bind` command is the equivalent of bash `bind -x` / zsh `bindkey`
+  - Fish `string sub -l N` for substring truncation, `string length` for length
+  - Fish `switch/case` uses glob patterns: `?` matches one character, `*` matches any
 ---
