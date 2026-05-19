@@ -100,7 +100,7 @@
         "Typecheck passes"
       ],
       "priority": 6,
-      "passes": false,
+      "passes": true,
       "notes": "Embedding model choice is an open question - start with a small sentence-transformers model via candle"
     },
     {

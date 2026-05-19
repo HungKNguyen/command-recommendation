@@ -21,6 +21,11 @@
 - `bson::DateTime::from_millis()` / `timestamp_millis()` for chrono <-> BSON conversion (no chrono feature needed)
 - MongoDB text search uses `$text`/`$search` with `$meta: "textScore"` for relevance scoring
 - MongoDB upsert pattern: `$inc` + `$setOnInsert` with `upsert: true` for transition counting
+- Embedder module in `crates/shared/src/embedder.rs` using feature hashing (trigrams + word unigrams) for lightweight local embeddings
+- Embedding dimension is 128 (EMBEDDING_DIM constant)
+- MongoDB `$vectorSearch` requires a pre-configured Atlas Vector Search index named "embedding_index"
+- Vector search fallback: if `$vectorSearch` fails (index not configured), falls back to `$text` search with a warning log
+- Embedding vectors are L2-normalized (unit vectors) for cosine similarity via dot product
 
 ---
 
@@ -99,4 +104,22 @@
   - MongoDB cursor requires `futures_util::StreamExt` for `.next()` iteration
   - MongoDB `aggregate()` pipeline needed for text search + scoring (not plain `find()`)
   - Integration tests for MongoDB require a running instance; unit tests cover doc serialization only
+---
+
+## 2026-05-19 - US-006
+- Created `embedder` module with feature hashing (character trigrams + word unigrams) for lightweight local embeddings
+- Embedding dimension: 128, L2-normalized to unit vectors for cosine similarity
+- Updated `command_to_doc` to embed command text and store as `embedding` field (array of f64)
+- Updated `search_commands` to try `$vectorSearch` aggregation pipeline first
+- `$vectorSearch` uses index name "embedding_index", generates query embedding, returns `vectorSearchScore`
+- Falls back to `$text` search with warning log if vector search is unavailable (index not configured)
+- Vector similarity score returned in `score_breakdown` as `embedding_similarity`
+- 31 tests passing (7 new: 6 embedder + 2 embedding-in-doc tests), typecheck passes
+- Files changed: crates/shared/src/embedder.rs (new), crates/shared/src/mongodb_store.rs, crates/shared/src/lib.rs
+- **Learnings for future iterations:**
+  - Feature hashing with trigrams + word unigrams produces reasonable similarity without ML model dependencies
+  - Empty text must be handled as special case (zero vector) before normalization
+  - `$vectorSearch` must be the first stage in a MongoDB aggregation pipeline
+  - Atlas Vector Search index must be pre-configured out-of-band; cannot be created via the MongoDB driver
+  - `Bson::Double` wrapping needed for embedding vector elements in BSON documents
 ---
