@@ -14,10 +14,11 @@ Recommendation Daemon (Rust)
 SQLite (local) or MongoDB (local or Atlas)
 ```
 
-Every command you run is captured with metadata (cwd, git repo, exit code, session). The daemon scores recommendations using:
+Every command you run is captured with metadata (cwd, git repo, exit code, session). The daemon scores recommendations using configurable weighted signals (see `[scoring]` in config):
 - **Repo/directory matching** — commands from the same project rank higher
 - **Recency/frequency** — recent and frequently-used commands score higher
 - **Markov chains** — learns command sequences (e.g., `git pull` → `npm install`)
+- **Fuzzy text matching** — partial and prefix matches against the query
 - **Embedding similarity** (with `neural-embeddings` feature) — find commands by intent, not just text
 
 ## Quick Start
@@ -117,15 +118,35 @@ socket_path = "~/.config/command-rec/daemon.sock"
 # Keybinding for the search overlay (default: ctrl-g)
 keybinding = "ctrl-g"
 
-# Weight for embedding similarity in scoring (default: 2.0)
-# Only used when built with neural-embeddings feature
-embedding_weight = 2.0
-
 # Debounce interval for prefix predictions in milliseconds (default: 100)
 debounce_ms = 100
+
+# Scoring weights — tune how recommendations are ranked.
+# Higher weight = more influence on the final score.
+[scoring]
+repo_weight = 3.0              # Boost for commands from the same git repo
+cwd_weight = 2.0               # Boost for commands from the same directory
+recency_weight = 1.5            # Boost for recently-run commands
+frequency_weight = 1.0          # Boost for frequently-run commands
+fuzzy_match_weight = 1.5        # Boost for fuzzy text match against query
+markov_weight = 2.5             # Boost for Markov chain (command sequence) match
+embedding_weight = 2.0          # Boost for embedding similarity (neural-embeddings only)
+recency_half_life_hours = 24.0  # How fast recency decays (lower = faster decay)
+
+# Data retention — automatic cleanup of old commands.
+[retention]
+max_commands = 50000    # Keep at most this many commands (0 = unlimited)
+max_age_days = 365      # Delete commands older than this (0 = unlimited)
+prune_interval_hours = 24  # How often the daemon checks for pruning (0 = disabled)
+
+# Feature toggles — enable/disable shell plugin behaviors.
+[features]
+enable_overlay = true       # Ctrl-G search overlay
+enable_predictions = true   # Post-command predictions (hint line after each command)
+enable_ghost_text = true    # Inline prefix suggestions as you type
 ```
 
-If the config file doesn't exist, sensible defaults are used (SQLite backend, `ctrl-g` keybinding).
+If the config file doesn't exist, sensible defaults are used (SQLite backend, `ctrl-g` keybinding). All sections and keys are optional — omitted values use their defaults shown above.
 
 ## Backends
 
@@ -199,22 +220,24 @@ Without this feature, the daemon uses text search + heuristic scoring only (no e
 
 ## Interaction Modes
 
-### Ctrl-G Search (explicit)
+Each mode can be independently enabled/disabled in the `[features]` config section.
 
-Press Ctrl-G to open a full-screen overlay showing ranked recommendations for your current context. Type to filter with fuzzy matching.
+### Ctrl-G Search (`enable_overlay`)
+
+Press Ctrl-G (or your configured keybinding) to open a full-screen overlay showing ranked recommendations for your current context. Type to filter with fuzzy matching.
 
 Each result shows:
 - Command text
 - Repository name (if different from current)
 - Relative timestamp (e.g., "2h ago")
 
-### Post-command Predictions
+### Post-command Predictions (`enable_predictions`)
 
-After each command, the system predicts likely next commands based on Markov chains and shows them as a hint line below the prompt. Press Tab to accept.
+After each command, the system predicts likely next commands based on Markov chains and shows them as a hint line below the prompt. Press Tab on an empty prompt to accept the top prediction.
 
-### Prefix Predictions (ghost text)
+### Prefix Predictions / Ghost Text (`enable_ghost_text`)
 
-As you type, ghost text appears showing the top suggestion matching your prefix. Press Tab or Right arrow to accept, or keep typing to refine.
+As you type, ghost text appears showing the top suggestion matching your prefix. Press Tab or Right arrow to accept, or keep typing to refine. The debounce interval (`debounce_ms`) controls how frequently the daemon is queried.
 
 ## Dependencies
 
