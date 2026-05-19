@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use mongodb::bson::{self, doc, Bson, Document};
@@ -5,14 +8,16 @@ use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Collection, IndexModel};
 use tracing::{info, warn};
 
-use crate::embedder;
+use crate::embedder::Embedder;
 use crate::storage::{HistoryStore, StorageError, Transition};
 use crate::types::{Command, CommandCandidate, SearchQuery};
 
-/// MongoDB Atlas-backed implementation of the HistoryStore trait.
+/// MongoDB-backed implementation of the HistoryStore trait.
+/// Supports local MongoDB (with or without vector search) and Atlas.
 pub struct MongoDbStore {
     commands: Collection<Document>,
     transitions: Collection<Document>,
+    embedder: Option<Arc<dyn Embedder>>,
 }
 
 fn map_db_err(e: impl std::fmt::Display) -> StorageError {
@@ -20,8 +25,12 @@ fn map_db_err(e: impl std::fmt::Display) -> StorageError {
 }
 
 impl MongoDbStore {
-    /// Connect to MongoDB Atlas and initialize the store.
-    pub async fn connect(connection_string: &str, database_name: &str) -> Result<Self, StorageError> {
+    /// Connect to MongoDB and initialize the store.
+    pub async fn connect(
+        connection_string: &str,
+        database_name: &str,
+        embedder: Option<Arc<dyn Embedder>>,
+    ) -> Result<Self, StorageError> {
         let client_options = ClientOptions::parse(connection_string)
             .await
             .map_err(|e| StorageError::Connection(format!("failed to parse MongoDB connection string: {e}")))?;
@@ -36,11 +45,12 @@ impl MongoDbStore {
         let store = Self {
             commands,
             transitions,
+            embedder,
         };
 
         store.ensure_indexes().await?;
 
-        info!("Connected to MongoDB Atlas database '{database_name}'");
+        info!("Connected to MongoDB database '{database_name}'");
         Ok(store)
     }
 
@@ -53,6 +63,7 @@ impl MongoDbStore {
         Self {
             commands,
             transitions,
+            embedder: None,
         }
     }
 
@@ -101,19 +112,29 @@ impl MongoDbStore {
     }
 }
 
-fn command_to_doc(command: &Command) -> Document {
-    let embedding = embedder::embed_text(&command.command);
-    let embedding_bson: Vec<Bson> = embedding.into_iter().map(Bson::Double).collect();
-
-    doc! {
+fn command_to_doc(command: &Command, embedder: &Option<Arc<dyn Embedder>>) -> Document {
+    let mut doc = doc! {
         "command": &command.command,
         "cwd": &command.cwd,
         "repo": command.repo.as_deref(),
         "timestamp": bson::DateTime::from_millis(command.timestamp.timestamp_millis()),
         "exit_code": command.exit_code,
         "session_id": &command.session_id,
-        "embedding": embedding_bson,
+    };
+
+    if let Some(ref emb) = embedder {
+        match emb.embed(&command.command) {
+            Ok(embedding) => {
+                let embedding_bson: Vec<Bson> = embedding.into_iter().map(|v| Bson::Double(v as f64)).collect();
+                doc.insert("embedding", embedding_bson);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to generate embedding for command: {e}");
+            }
+        }
     }
+
+    doc
 }
 
 fn doc_to_command(doc: &Document) -> Result<Command, StorageError> {
@@ -145,19 +166,26 @@ impl MongoDbStore {
     async fn vector_search(
         &self,
         query: &SearchQuery,
+        limit: usize,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         use futures_util::StreamExt;
 
-        let query_embedding = embedder::embed_text(&query.query);
+        let emb = self.embedder.as_ref().ok_or_else(|| {
+            StorageError::Database("vector search requires an embedder".to_string())
+        })?;
+
+        let query_embedding = emb.embed(&query.query).map_err(|e| {
+            StorageError::Database(format!("failed to embed query: {e}"))
+        })?;
         let query_embedding_bson: Vec<Bson> =
-            query_embedding.into_iter().map(Bson::Double).collect();
+            query_embedding.into_iter().map(|v| Bson::Double(v as f64)).collect();
 
         let mut vector_search_doc = doc! {
             "index": "embedding_index",
             "path": "embedding",
             "queryVector": query_embedding_bson,
-            "numCandidates": (query.limit as i64) * 10,
-            "limit": query.limit as i64,
+            "numCandidates": (limit as i64) * 10,
+            "limit": limit as i64,
         };
 
         // Add filter for repo/cwd if provided
@@ -177,7 +205,7 @@ impl MongoDbStore {
             doc! { "$addFields": {
                 "vector_score": { "$meta": "vectorSearchScore" }
             }},
-            doc! { "$limit": query.limit as i64 },
+            doc! { "$limit": limit as i64 },
         ];
 
         let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
@@ -204,6 +232,7 @@ impl MongoDbStore {
     async fn text_search(
         &self,
         query: &SearchQuery,
+        limit: usize,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         use futures_util::StreamExt;
 
@@ -222,7 +251,7 @@ impl MongoDbStore {
             doc! { "$match": &filter },
             doc! { "$addFields": { "text_score": { "$meta": "textScore" } } },
             doc! { "$sort": { "text_score": { "$meta": "textScore" } } },
-            doc! { "$limit": query.limit as i64 },
+            doc! { "$limit": limit as i64 },
         ];
 
         let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
@@ -249,7 +278,7 @@ impl MongoDbStore {
 #[async_trait]
 impl HistoryStore for MongoDbStore {
     async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
-        let doc = command_to_doc(command);
+        let doc = command_to_doc(command, &self.embedder);
         self.commands.insert_one(doc).await.map_err(map_db_err)?;
         Ok(())
     }
@@ -258,14 +287,48 @@ impl HistoryStore for MongoDbStore {
         &self,
         query: &SearchQuery,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
-        // Try vector search first, fall back to text search if unavailable
-        match self.vector_search(query).await {
-            Ok(results) => Ok(results),
+        // Over-fetch from each source for better candidate pool after merging
+        let search_limit = query.limit * 2;
+
+        let text_results = match self.text_search(query, search_limit).await {
+            Ok(r) => r,
             Err(e) => {
-                warn!("Vector search unavailable, falling back to text search: {e}");
-                self.text_search(query).await
+                warn!("Text search failed: {e}");
+                Vec::new()
             }
+        };
+
+        if self.embedder.is_none() {
+            return Ok(text_results);
         }
+
+        let vec_results = match self.vector_search(query, search_limit).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("Vector search unavailable: {e}");
+                return Ok(text_results);
+            }
+        };
+
+        // Merge: union by command text, combine raw_scores from both sources
+        let mut merged: std::collections::HashMap<String, CommandCandidate> =
+            std::collections::HashMap::new();
+
+        for c in text_results {
+            merged.entry(c.command.command.clone()).or_insert(c);
+        }
+        for c in vec_results {
+            merged
+                .entry(c.command.command.clone())
+                .and_modify(|existing| {
+                    for (k, v) in &c.raw_scores {
+                        existing.raw_scores.insert(k.clone(), *v);
+                    }
+                })
+                .or_insert(c);
+        }
+
+        Ok(merged.into_values().collect())
     }
 
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
@@ -350,6 +413,35 @@ impl HistoryStore for MongoDbStore {
 
         Ok(transitions)
     }
+
+    async fn count_commands(&self) -> Result<u64, StorageError> {
+        let count = self
+            .commands
+            .count_documents(doc! {})
+            .await
+            .map_err(map_db_err)?;
+        Ok(count)
+    }
+
+    async fn get_imported_commands(&self) -> Result<HashSet<(String, String)>, StorageError> {
+        use futures_util::StreamExt;
+
+        let filter = doc! { "cwd": "" };
+        let mut cursor = self.commands.find(filter).await.map_err(map_db_err)?;
+
+        let mut set = HashSet::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let bson_ts = doc.get_datetime("timestamp").map_err(map_db_err)?;
+            let millis = bson_ts.timestamp_millis();
+            let timestamp = DateTime::<Utc>::from_timestamp_millis(millis)
+                .ok_or_else(|| StorageError::Database(format!("invalid timestamp millis: {millis}")))?;
+            set.insert((command, timestamp.to_rfc3339()));
+        }
+
+        Ok(set)
+    }
 }
 
 #[cfg(test)]
@@ -371,7 +463,7 @@ mod tests {
     #[test]
     fn test_command_to_doc() {
         let cmd = make_command("cargo build", "/project", Some("/project"), "s1");
-        let doc = command_to_doc(&cmd);
+        let doc = command_to_doc(&cmd, &None);
 
         assert_eq!(doc.get_str("command").unwrap(), "cargo build");
         assert_eq!(doc.get_str("cwd").unwrap(), "/project");
@@ -382,42 +474,18 @@ mod tests {
     }
 
     #[test]
-    fn test_command_to_doc_includes_embedding() {
+    fn test_command_to_doc_no_embedding_without_embedder() {
         let cmd = make_command("cargo build", "/project", Some("/project"), "s1");
-        let doc = command_to_doc(&cmd);
+        let doc = command_to_doc(&cmd, &None);
 
-        let embedding = doc.get_array("embedding").expect("embedding field should exist");
-        assert_eq!(
-            embedding.len(),
-            crate::embedder::EMBEDDING_DIM,
-            "embedding should have {} dimensions",
-            crate::embedder::EMBEDDING_DIM
-        );
-
-        // Each element should be a Double
-        for elem in embedding {
-            assert!(
-                matches!(elem, Bson::Double(_)),
-                "embedding elements should be f64"
-            );
-        }
-    }
-
-    #[test]
-    fn test_command_to_doc_embedding_is_deterministic() {
-        let cmd = make_command("git push origin main", "/project", Some("/project"), "s1");
-        let doc1 = command_to_doc(&cmd);
-        let doc2 = command_to_doc(&cmd);
-
-        let emb1 = doc1.get_array("embedding").unwrap();
-        let emb2 = doc2.get_array("embedding").unwrap();
-        assert_eq!(emb1, emb2);
+        // Without an embedder, no embedding field should be present
+        assert!(doc.get_array("embedding").is_err());
     }
 
     #[test]
     fn test_command_to_doc_no_repo() {
         let cmd = make_command("ls", "/home", None, "s1");
-        let doc = command_to_doc(&cmd);
+        let doc = command_to_doc(&cmd, &None);
 
         assert_eq!(doc.get_str("command").unwrap(), "ls");
         assert!(doc.get_str("repo").is_err()); // null, not a string
@@ -426,7 +494,7 @@ mod tests {
     #[test]
     fn test_doc_to_command_roundtrip() {
         let cmd = make_command("cargo test", "/project", Some("/project"), "s1");
-        let doc = command_to_doc(&cmd);
+        let doc = command_to_doc(&cmd, &None);
         let restored = doc_to_command(&doc).unwrap();
 
         assert_eq!(restored.command, cmd.command);
@@ -442,7 +510,7 @@ mod tests {
     #[test]
     fn test_doc_to_command_no_repo_roundtrip() {
         let cmd = make_command("pwd", "/home", None, "s2");
-        let doc = command_to_doc(&cmd);
+        let doc = command_to_doc(&cmd, &None);
         let restored = doc_to_command(&doc).unwrap();
 
         assert_eq!(restored.command, "pwd");

@@ -10,6 +10,9 @@ pub mod storage;
 pub mod types;
 
 pub use config::{BackendChoice, Config, ConfigError};
+pub use embedder::{Embedder, EmbedderError};
+#[cfg(feature = "neural-embeddings")]
+pub use embedder::{SentenceEmbedder, EMBEDDING_DIM};
 pub use ipc::{
     CaptureCommand, IpcRequest, IpcResponse, PredictNext, PredictNextResponse, SearchRequest,
     SearchResponse, Status, StatusResponse,
@@ -22,6 +25,6 @@ pub use storage::{HistoryStore, StorageError, Transition};
 pub use types::{Command, CommandCandidate, Recommendation, SearchQuery};
 
 pub use import::{
-    detect_history_files, import_commands, parse_bash_history, parse_fish_history,
-    parse_zsh_history, build_dedup_set, ImportResult, ShellType,
+    build_dedup_set, detect_history_files, import_commands, parse_bash_history, parse_fish_history,
+    parse_zsh_history, ImportResult, ShellType,
 };

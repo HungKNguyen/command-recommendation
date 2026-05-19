@@ -1,21 +1,33 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 
+use crate::embedder::Embedder;
 use crate::storage::{HistoryStore, StorageError, Transition};
 use crate::types::{Command, CommandCandidate, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
+///
+/// When built with `neural-embeddings`, also maintains a USearch HNSW index
+/// for fast approximate nearest neighbor vector search alongside FTS5.
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    #[cfg(feature = "neural-embeddings")]
+    embedder: Option<Arc<dyn Embedder>>,
+    #[cfg(feature = "neural-embeddings")]
+    vector_index: Arc<Mutex<Option<usearch::Index>>>,
 }
 
 impl SqliteStore {
     /// Open (or create) a SQLite database at the given path and run migrations.
-    pub fn open(path: &Path) -> Result<Self, StorageError> {
+    pub fn open(path: &Path, embedder: Option<Arc<dyn Embedder>>) -> Result<Self, StorageError> {
+        #[cfg(not(feature = "neural-embeddings"))]
+        let _ = embedder;
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 StorageError::Connection(format!("failed to create db directory: {e}"))
@@ -26,9 +38,15 @@ impl SqliteStore {
             .map_err(|e| StorageError::Connection(format!("failed to open SQLite db: {e}")))?;
 
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            #[cfg(feature = "neural-embeddings")]
+            embedder,
+            #[cfg(feature = "neural-embeddings")]
+            vector_index: Arc::new(Mutex::new(None)),
         };
         store.run_migrations()?;
+        #[cfg(feature = "neural-embeddings")]
+        store.init_vector_index()?;
         Ok(store)
     }
 
@@ -39,7 +57,11 @@ impl SqliteStore {
             .map_err(|e| StorageError::Connection(format!("failed to open in-memory db: {e}")))?;
 
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            #[cfg(feature = "neural-embeddings")]
+            embedder: None,
+            #[cfg(feature = "neural-embeddings")]
+            vector_index: Arc::new(Mutex::new(None)),
         };
         store.run_migrations()?;
         Ok(store)
@@ -98,54 +120,101 @@ impl SqliteStore {
         )
         .map_err(|e| StorageError::Database(format!("migration failed: {e}")))?;
 
-        Ok(())
-    }
-}
-
-fn map_db_err(e: rusqlite::Error) -> StorageError {
-    StorageError::Database(e.to_string())
-}
-
-#[async_trait]
-impl HistoryStore for SqliteStore {
-    async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
-
-        conn.execute(
-            "INSERT INTO commands (command, cwd, repo, timestamp, exit_code, session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                command.command,
-                command.cwd,
-                command.repo,
-                command.timestamp.to_rfc3339(),
-                command.exit_code,
-                command.session_id,
-            ],
-        )
-        .map_err(map_db_err)?;
+        // Add embedding column if neural-embeddings feature is enabled
+        #[cfg(feature = "neural-embeddings")]
+        {
+            // Add embedding column if it doesn't exist
+            let has_embedding: bool = conn
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('commands') WHERE name = 'embedding'")
+                .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+                .map(|c| c > 0)
+                .unwrap_or(false);
+            if !has_embedding {
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN embedding BLOB")
+                    .map_err(|e| StorageError::Database(format!("failed to add embedding column: {e}")))?;
+            }
+        }
 
         Ok(())
     }
 
-    async fn search_commands(
-        &self,
-        query: &SearchQuery,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
+    /// Initialize the USearch HNSW vector index from existing embeddings in SQLite.
+    #[cfg(feature = "neural-embeddings")]
+    fn init_vector_index(&self) -> Result<(), StorageError> {
+        if self.embedder.is_none() {
+            return Ok(());
+        }
+
+        let dim = self.embedder.as_ref().unwrap().dimension();
         let conn = self.conn.lock().map_err(|e| {
             StorageError::Database(format!("lock poisoned: {e}"))
         })?;
 
-        // Use FTS5 for full-text search, joining back to commands for filters.
-        // Tokenize the query: wrap each word with * for prefix matching.
+        let index = usearch::new_index(&usearch::IndexOptions {
+            dimensions: dim,
+            metric: usearch::MetricKind::Cos,
+            quantization: usearch::ScalarKind::F32,
+            ..Default::default()
+        })
+        .map_err(|e| StorageError::Database(format!("failed to create USearch index: {e}")))?;
+
+        // Load existing embeddings from SQLite into the index
+        let mut stmt = conn
+            .prepare("SELECT id, embedding FROM commands WHERE embedding IS NOT NULL")
+            .map_err(map_db_err)?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let blob: Vec<u8> = row.get(1)?;
+                Ok((id, blob))
+            })
+            .map_err(map_db_err)?;
+
+        let mut count = 0u64;
+        for row in rows {
+            let (id, blob) = row.map_err(map_db_err)?;
+            // Blob is raw f32 bytes
+            if blob.len() == dim * 4 {
+                let floats: Vec<f32> = blob
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                if let Err(e) = index.reserve((count + 1) as usize) {
+                    tracing::warn!("Failed to reserve USearch capacity during init: {e}");
+                }
+                if let Err(e) = index.add(id as u64, &floats) {
+                    tracing::warn!("Failed to add embedding to USearch index during init: {e}");
+                }
+                count += 1;
+            }
+        }
+
+        if count > 0 {
+            tracing::info!("Loaded {count} embeddings into USearch HNSW index");
+        }
+
+        let mut idx = self.vector_index.lock().map_err(|e| {
+            StorageError::Database(format!("lock poisoned: {e}"))
+        })?;
+        *idx = Some(index);
+
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    fn fts5_search(conn: &Connection, query: &SearchQuery, limit: usize) -> Result<Vec<CommandCandidate>, StorageError> {
         let fts_query = query
             .query
             .split_whitespace()
             .map(|word| format!("\"{}\"*", word.replace('"', "")))
             .collect::<Vec<_>>()
             .join(" ");
+
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut sql = String::from(
             "SELECT c.command, c.cwd, c.repo, c.timestamp, c.exit_code, c.session_id, f.rank
@@ -167,10 +236,9 @@ impl HistoryStore for SqliteStore {
             param_values.push(Box::new(cwd.clone()));
             param_idx += 1;
         }
-        let _ = param_idx;
-
         sql.push_str(" ORDER BY f.rank");
-        sql.push_str(&format!(" LIMIT {}", query.limit));
+        sql.push_str(&format!(" LIMIT ?{param_idx}"));
+        param_values.push(Box::new(limit as i64));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(|p| p.as_ref()).collect();
@@ -196,7 +264,7 @@ impl HistoryStore for SqliteStore {
             let timestamp: DateTime<Utc> = ts_str
                 .parse()
                 .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
-            let mut raw_scores = std::collections::HashMap::new();
+            let mut raw_scores = HashMap::new();
             raw_scores.insert("fts5_rank".to_string(), -rank);
             results.push(CommandCandidate {
                 command: Command {
@@ -214,51 +282,265 @@ impl HistoryStore for SqliteStore {
         Ok(results)
     }
 
-    async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
-        let conn = self.conn.lock().map_err(|e| {
+    #[cfg(feature = "neural-embeddings")]
+    fn usearch_search_inner(
+        conn: &Connection,
+        query: &SearchQuery,
+        limit: usize,
+        embedder: &Option<Arc<dyn Embedder>>,
+        vector_index: &Arc<Mutex<Option<usearch::Index>>>,
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        let emb = match embedder.as_ref() {
+            Some(e) => e,
+            None => return Ok(Vec::new()),
+        };
+
+        let idx_guard = vector_index.lock().map_err(|e| {
             StorageError::Database(format!("lock poisoned: {e}"))
         })?;
+        let index = match idx_guard.as_ref() {
+            Some(i) if i.size() > 0 => i,
+            _ => return Ok(Vec::new()),
+        };
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT command, cwd, repo, timestamp, exit_code, session_id
-                 FROM commands
-                 WHERE session_id = ?1
-                 ORDER BY timestamp ASC",
+        let query_embedding = emb.embed(&query.query).map_err(|e| {
+            StorageError::Database(format!("failed to embed query: {e}"))
+        })?;
+
+        let search_result = index.search(&query_embedding, limit).map_err(|e| {
+            StorageError::Database(format!("USearch search failed: {e}"))
+        })?;
+
+        let mut results = Vec::new();
+        for i in 0..search_result.keys.len() {
+            let row_id = search_result.keys[i] as i64;
+            let distance = search_result.distances[i];
+            // Convert cosine distance to similarity (1 - distance)
+            let similarity = 1.0 - distance as f64;
+
+            // Fetch the full command record by rowid
+            let row = conn.query_row(
+                "SELECT command, cwd, repo, timestamp, exit_code, session_id FROM commands WHERE id = ?1",
+                params![row_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i32>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            );
+
+            if let Ok((cmd, cwd, repo, ts_str, exit_code, session_id)) = row {
+                if let Ok(timestamp) = ts_str.parse::<DateTime<Utc>>() {
+                    let mut raw_scores = HashMap::new();
+                    raw_scores.insert("embedding_similarity".to_string(), similarity);
+                    results.push(CommandCandidate {
+                        command: Command {
+                            command: cmd,
+                            cwd,
+                            repo,
+                            timestamp,
+                            exit_code,
+                            session_id,
+                        },
+                        raw_scores,
+                    });
+                }
+            }
+        }
+
+        Ok(results)
+    }
+}
+
+fn map_db_err(e: rusqlite::Error) -> StorageError {
+    StorageError::Database(e.to_string())
+}
+
+#[async_trait]
+impl HistoryStore for SqliteStore {
+    async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
+        let conn = self.conn.clone();
+        let command = command.clone();
+        #[cfg(feature = "neural-embeddings")]
+        let embedder = self.embedder.clone();
+        #[cfg(feature = "neural-embeddings")]
+        let vector_index = self.vector_index.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            #[cfg(feature = "neural-embeddings")]
+            {
+                let embedding = embedder.as_ref().and_then(|emb| {
+                    emb.embed(&command.command).ok()
+                });
+
+                let embedding_blob: Option<Vec<u8>> = embedding.as_ref().map(|v| {
+                    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+                });
+
+                conn.execute(
+                    "INSERT INTO commands (command, cwd, repo, timestamp, exit_code, session_id, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        command.command,
+                        command.cwd,
+                        command.repo,
+                        command.timestamp.to_rfc3339(),
+                        command.exit_code,
+                        command.session_id,
+                        embedding_blob,
+                    ],
+                )
+                .map_err(map_db_err)?;
+
+                if let Some(ref emb_vec) = embedding {
+                    if let Ok(idx_guard) = vector_index.lock() {
+                        if let Some(ref index) = *idx_guard {
+                            let last_id = conn.last_insert_rowid();
+                            if index.size() >= index.capacity() {
+                                let new_cap = (index.capacity() * 2).max(1024);
+                                if let Err(e) = index.reserve(new_cap) {
+                                    tracing::warn!("Failed to reserve USearch capacity: {e}");
+                                }
+                            }
+                            if let Err(e) = index.add(last_id as u64, emb_vec.as_slice()) {
+                                tracing::warn!("Failed to add embedding to USearch index: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(feature = "neural-embeddings"))]
+            conn.execute(
+                "INSERT INTO commands (command, cwd, repo, timestamp, exit_code, session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    command.command,
+                    command.cwd,
+                    command.repo,
+                    command.timestamp.to_rfc3339(),
+                    command.exit_code,
+                    command.session_id,
+                ],
             )
             .map_err(map_db_err)?;
 
-        let rows = stmt
-            .query_map(params![session_id], |row| {
-                let ts_str: String = row.get(3)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    ts_str,
-                    row.get::<_, i32>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(map_db_err)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
 
-        let mut commands = Vec::new();
-        for row in rows {
-            let (command, cwd, repo, ts_str, exit_code, sid) = row.map_err(map_db_err)?;
-            let timestamp: DateTime<Utc> = ts_str
-                .parse()
-                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
-            commands.push(Command {
-                command,
-                cwd,
-                repo,
-                timestamp,
-                exit_code,
-                session_id: sid,
-            });
-        }
+    async fn search_commands(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        let conn = self.conn.clone();
+        let query = query.clone();
+        #[cfg(feature = "neural-embeddings")]
+        let embedder = self.embedder.clone();
+        #[cfg(feature = "neural-embeddings")]
+        let vector_index = self.vector_index.clone();
 
-        Ok(commands)
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            // Over-fetch from each source for better candidate pool after merging
+            let search_limit = query.limit * 2;
+
+            let fts_results = SqliteStore::fts5_search(&conn, &query, search_limit)?;
+
+            #[cfg(feature = "neural-embeddings")]
+            let vec_results = SqliteStore::usearch_search_inner(&conn, &query, search_limit, &embedder, &vector_index)?;
+            #[cfg(not(feature = "neural-embeddings"))]
+            let vec_results: Vec<CommandCandidate> = Vec::new();
+
+            if vec_results.is_empty() {
+                return Ok(fts_results);
+            }
+
+            let mut merged: HashMap<String, CommandCandidate> = HashMap::new();
+            for c in fts_results {
+                merged.entry(c.command.command.clone()).or_insert(c);
+            }
+            for c in vec_results {
+                merged
+                    .entry(c.command.command.clone())
+                    .and_modify(|existing| {
+                        for (k, v) in &c.raw_scores {
+                            existing.raw_scores.insert(k.clone(), *v);
+                        }
+                    })
+                    .or_insert(c);
+            }
+            Ok(merged.into_values().collect())
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
+        let conn = self.conn.clone();
+        let session_id = session_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT command, cwd, repo, timestamp, exit_code, session_id
+                     FROM commands
+                     WHERE session_id = ?1
+                     ORDER BY timestamp ASC",
+                )
+                .map_err(map_db_err)?;
+
+            let rows = stmt
+                .query_map(params![session_id], |row| {
+                    let ts_str: String = row.get(3)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        ts_str,
+                        row.get::<_, i32>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(map_db_err)?;
+
+            let mut commands = Vec::new();
+            for row in rows {
+                let (command, cwd, repo, ts_str, exit_code, sid) = row.map_err(map_db_err)?;
+                let timestamp: DateTime<Utc> = ts_str
+                    .parse()
+                    .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+                commands.push(Command {
+                    command,
+                    cwd,
+                    repo,
+                    timestamp,
+                    exit_code,
+                    session_id: sid,
+                });
+            }
+            Ok(commands)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
     }
 
     async fn record_transition(
@@ -267,20 +549,27 @@ impl HistoryStore for SqliteStore {
         from_command: &str,
         to_command: &str,
     ) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
+        let conn = self.conn.clone();
+        let repo = repo.to_string();
+        let from_command = from_command.to_string();
+        let to_command = to_command.to_string();
 
-        conn.execute(
-            "INSERT INTO transitions (repo, from_command, to_command, count)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(repo, from_command, to_command)
-             DO UPDATE SET count = count + 1",
-            params![repo, from_command, to_command],
-        )
-        .map_err(map_db_err)?;
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            conn.execute(
+                "INSERT INTO transitions (repo, from_command, to_command, count)
+                 VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(repo, from_command, to_command)
+                 DO UPDATE SET count = count + 1",
+                params![repo, from_command, to_command],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
     }
 
     async fn get_transitions(
@@ -288,35 +577,86 @@ impl HistoryStore for SqliteStore {
         repo: &str,
         from_command: &str,
     ) -> Result<Vec<Transition>, StorageError> {
-        let conn = self.conn.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
+        let conn = self.conn.clone();
+        let repo = repo.to_string();
+        let from_command = from_command.to_string();
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT from_command, to_command, count
-                 FROM transitions
-                 WHERE repo = ?1 AND from_command = ?2
-                 ORDER BY count DESC",
-            )
-            .map_err(map_db_err)?;
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
 
-        let rows = stmt
-            .query_map(params![repo, from_command], |row| {
-                Ok(Transition {
-                    from_command: row.get(0)?,
-                    to_command: row.get(1)?,
-                    count: row.get(2)?,
+            let mut stmt = conn
+                .prepare(
+                    "SELECT from_command, to_command, count
+                     FROM transitions
+                     WHERE repo = ?1 AND from_command = ?2
+                     ORDER BY count DESC",
+                )
+                .map_err(map_db_err)?;
+
+            let rows = stmt
+                .query_map(params![repo, from_command], |row| {
+                    Ok(Transition {
+                        from_command: row.get(0)?,
+                        to_command: row.get(1)?,
+                        count: row.get(2)?,
+                    })
                 })
-            })
-            .map_err(map_db_err)?;
+                .map_err(map_db_err)?;
 
-        let mut transitions = Vec::new();
-        for row in rows {
-            transitions.push(row.map_err(map_db_err)?);
-        }
+            let mut transitions = Vec::new();
+            for row in rows {
+                transitions.push(row.map_err(map_db_err)?);
+            }
+            Ok(transitions)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
 
-        Ok(transitions)
+    async fn count_commands(&self) -> Result<u64, StorageError> {
+        let conn = self.conn.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            let count: u64 = conn
+                .query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0))
+                .map_err(map_db_err)?;
+            Ok(count)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn get_imported_commands(&self) -> Result<HashSet<(String, String)>, StorageError> {
+        let conn = self.conn.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            let mut stmt = conn
+                .prepare("SELECT command, timestamp FROM commands WHERE cwd = ''")
+                .map_err(map_db_err)?;
+
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(map_db_err)?;
+
+            let mut set = HashSet::new();
+            for row in rows {
+                set.insert(row.map_err(map_db_err)?);
+            }
+            Ok(set)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
     }
 }
 
@@ -653,7 +993,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fts5_respects_limit() {
+    async fn test_count_commands() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert_eq!(store.count_commands().await.unwrap(), 0);
+
+        store.save_command(&make_command("ls", "/home", None, "s1")).await.unwrap();
+        store.save_command(&make_command("pwd", "/home", None, "s1")).await.unwrap();
+        assert_eq!(store.count_commands().await.unwrap(), 2);
+
+        store.save_command(&make_command("echo hi", "/home", None, "s1")).await.unwrap();
+        assert_eq!(store.count_commands().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_get_imported_commands() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Regular commands (non-empty cwd) should not appear
+        store.save_command(&make_command("cargo build", "/project", Some("/project"), "s1")).await.unwrap();
+
+        // Imported commands (empty cwd) should appear
+        let ts = Utc::now();
+        let imported = Command {
+            command: "echo hello".to_string(),
+            cwd: String::new(),
+            repo: None,
+            timestamp: ts,
+            exit_code: 0,
+            session_id: "import-1".to_string(),
+        };
+        store.save_command(&imported).await.unwrap();
+
+        let set = store.get_imported_commands().await.unwrap();
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&("echo hello".to_string(), ts.to_rfc3339())));
+    }
+
+    #[tokio::test]
+    async fn test_fts5_overfetch_limit() {
         let store = SqliteStore::open_in_memory().unwrap();
 
         for i in 0..20 {
@@ -676,7 +1053,9 @@ mod tests {
             limit: 5,
         };
 
+        // Store over-fetches (limit * 2) for better candidate pool;
+        // final truncation to query.limit happens in the daemon after scoring.
         let results = store.search_commands(&query).await.unwrap();
-        assert_eq!(results.len(), 5);
+        assert_eq!(results.len(), 10); // 5 * 2 = 10 over-fetch
     }
 }

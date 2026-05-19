@@ -234,33 +234,9 @@ pub async fn import_commands(
 }
 
 /// Fetch existing (command, timestamp) pairs from the store for dedup.
-/// This queries all commands with empty cwd (import signature) to build the dedup set.
-pub async fn build_dedup_set(_store: &dyn HistoryStore) -> Result<HashSet<(String, String)>, StorageError> {
-    // Query for import-session commands. We use get_session_history with a wildcard,
-    // but since that's per-session, we'll use search_commands with an empty query instead.
-    // Actually, the simplest approach: for SQLite, we can query directly.
-    // But to stay backend-agnostic, we search with empty query and high limit.
-    // This won't scale to huge datasets, but for import dedup it's practical.
-    let query = crate::types::SearchQuery {
-        query: String::new(),
-        repo_filter: None,
-        cwd_filter: None,
-        previous_command: None,
-        limit: 1_000_000,
-    };
-
-    // search_commands with empty query may not return anything useful via FTS.
-    // We need a different approach. Let's just return an empty set for the first import
-    // and rely on the store's behavior. For true idempotency, we'll add a method to check.
-    //
-    // Actually, the pragmatic approach: the import function checks for duplicates by
-    // trying to query existing commands. Since we control the import session_id prefix,
-    // we can identify imported commands.
-    //
-    // For now, return empty set. The import is fast enough that re-importing
-    // with duplicates is acceptable, and we can add a `command_exists` query later.
-    let _ = query;
-    Ok(HashSet::new())
+/// Queries all commands with empty cwd (the import signature) to build the dedup set.
+pub async fn build_dedup_set(store: &dyn HistoryStore) -> Result<HashSet<(String, String)>, StorageError> {
+    store.get_imported_commands().await
 }
 
 #[cfg(test)]
@@ -381,5 +357,51 @@ mod tests {
         let result = import_commands(&store, entries, &dedup).await.unwrap();
         assert_eq!(result.imported, 1);
         assert_eq!(result.skipped_duplicates, 1);
+    }
+
+    #[tokio::test]
+    async fn test_build_dedup_set_returns_imported_commands() {
+        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+
+        // Import some commands (empty cwd)
+        let ts = Utc::now();
+        let entries = vec![
+            ("echo hello".to_string(), Some(ts)),
+            ("git status".to_string(), Some(ts)),
+        ];
+        let dedup = HashSet::new();
+        import_commands(&store, entries, &dedup).await.unwrap();
+
+        // build_dedup_set should now find them
+        let set = build_dedup_set(&store).await.unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&("echo hello".to_string(), ts.to_rfc3339())));
+        assert!(set.contains(&("git status".to_string(), ts.to_rfc3339())));
+    }
+
+    #[tokio::test]
+    async fn test_reimport_is_idempotent() {
+        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+        let ts = Utc::now();
+
+        let entries = vec![
+            ("echo hello".to_string(), Some(ts)),
+            ("git status".to_string(), Some(ts)),
+        ];
+
+        // First import
+        let dedup1 = build_dedup_set(&store).await.unwrap();
+        let result1 = import_commands(&store, entries.clone(), &dedup1).await.unwrap();
+        assert_eq!(result1.imported, 2);
+        assert_eq!(result1.skipped_duplicates, 0);
+
+        // Second import — should skip all duplicates
+        let dedup2 = build_dedup_set(&store).await.unwrap();
+        let result2 = import_commands(&store, entries, &dedup2).await.unwrap();
+        assert_eq!(result2.imported, 0);
+        assert_eq!(result2.skipped_duplicates, 2);
+
+        // Total count should still be 2
+        assert_eq!(store.count_commands().await.unwrap(), 2);
     }
 }

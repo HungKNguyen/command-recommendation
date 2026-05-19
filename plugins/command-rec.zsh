@@ -599,22 +599,6 @@ else
 fi
 zle -N zle-line-init _command_rec_zle_line_init
 
-# Tab widget: accept first prediction if buffer is empty, else default completion.
-# shellcheck disable=SC2329
-_command_rec_accept_prediction() {
-    if [[ -z "$BUFFER" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
-        # shellcheck disable=SC2034
-        LBUFFER="${_command_rec_predictions[1]}"
-        # shellcheck disable=SC2034
-        RBUFFER=""
-        _command_rec_predictions=()
-        zle reset-prompt
-    else
-        zle expand-or-complete
-    fi
-}
-zle -N _command_rec_accept_prediction
-
 # ---------------------------------------------------------------------------
 # Prefix predictions: suggest commands as the user types (ghost text)
 # ---------------------------------------------------------------------------

@@ -239,34 +239,29 @@ async fn async_daemon(config: Config) {
 
     let socket_path = &config.socket_path;
 
-    // Clean up stale socket file
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-
-    // Ensure parent directory exists
-    if let Some(parent) = socket_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::error!("Failed to create socket directory: {e}");
-            return;
-        }
-    }
-
-    let listener = match UnixListener::bind(socket_path) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("Failed to bind UNIX socket at {}: {e}", socket_path.display());
-            return;
+    // Initialize embedder before anything else (model load takes 1-3s)
+    #[cfg(feature = "neural-embeddings")]
+    let embedder: Option<std::sync::Arc<dyn command_rec_shared::Embedder>> = {
+        tracing::info!("Initializing neural sentence embedder...");
+        match command_rec_shared::SentenceEmbedder::new() {
+            Ok(e) => {
+                tracing::info!("Neural embedder ready (384-dim)");
+                Some(std::sync::Arc::new(e))
+            }
+            Err(e) => {
+                tracing::warn!("Failed to initialize neural embedder, running without embeddings: {e}");
+                None
+            }
         }
     };
-
-    tracing::info!("Listening on {}", socket_path.display());
+    #[cfg(not(feature = "neural-embeddings"))]
+    let embedder: Option<std::sync::Arc<dyn command_rec_shared::Embedder>> = None;
 
     // Create the backend store
-    let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
+    let store: Arc<dyn command_rec_shared::HistoryStore> = match config.backend {
         BackendChoice::Sqlite => {
-            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path) {
-                Ok(s) => Box::new(s),
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, embedder.clone()) {
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::error!("Failed to open SQLite store: {e}");
                     return;
@@ -278,8 +273,8 @@ async fn async_daemon(config: Config) {
                 .mongodb_connection_string
                 .as_deref()
                 .unwrap_or("mongodb://localhost:27017");
-            match command_rec_shared::MongoDbStore::connect(conn_str, "command_rec").await {
-                Ok(s) => Box::new(s),
+            match command_rec_shared::MongoDbStore::connect(conn_str, &config.mongodb_database_name, embedder.clone()).await {
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::error!("Failed to connect to MongoDB: {e}");
                     return;
@@ -287,13 +282,30 @@ async fn async_daemon(config: Config) {
             }
         }
     };
-
-    let store = Arc::new(store);
     let backend_name = match config.backend {
         BackendChoice::Sqlite => "sqlite".to_string(),
         BackendChoice::Mongodb => "mongodb".to_string(),
     };
     let session_tracker: SessionTracker = Arc::new(Mutex::new(HashMap::new()));
+
+    // Bind socket only after embedder + store are ready
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    if let Some(parent) = socket_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::error!("Failed to create socket directory: {e}");
+            return;
+        }
+    }
+    let listener = match UnixListener::bind(socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("Failed to bind UNIX socket at {}: {e}", socket_path.display());
+            return;
+        }
+    };
+    tracing::info!("Listening on {}", socket_path.display());
 
     loop {
         tokio::select! {
@@ -341,7 +353,7 @@ async fn shutdown_signal() {
 
 async fn handle_connection(
     stream: tokio::net::UnixStream,
-    store: Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: Arc<dyn command_rec_shared::HistoryStore>,
     backend_name: &str,
     session_tracker: SessionTracker,
     embedding_weight: f64,
@@ -352,9 +364,14 @@ async fn handle_connection(
 
     loop {
         line.clear();
-        match buf_reader.read_line(&mut line).await {
-            Ok(0) => break, // Connection closed
-            Ok(_) => {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            buf_reader.read_line(&mut line),
+        )
+        .await
+        {
+            Ok(Ok(0)) => break, // Connection closed
+            Ok(Ok(_)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -382,8 +399,12 @@ async fn handle_connection(
                     break;
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::debug!("Connection read error: {e}");
+                break;
+            }
+            Err(_) => {
+                tracing::debug!("Connection timed out after 30s of inactivity");
                 break;
             }
         }
@@ -392,18 +413,24 @@ async fn handle_connection(
 
 async fn process_request(
     request: IpcRequest,
-    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: &Arc<dyn command_rec_shared::HistoryStore>,
     backend_name: &str,
     session_tracker: &SessionTracker,
     embedding_weight: f64,
 ) -> IpcResponse {
     match request {
         IpcRequest::Status(_) => {
-            // For now, command_count is 0 - will be wired up properly in future stories
+            let command_count = match store.count_commands().await {
+                Ok(count) => count,
+                Err(e) => {
+                    tracing::warn!("Failed to count commands: {e}");
+                    0
+                }
+            };
             IpcResponse::StatusResponse(command_rec_shared::StatusResponse {
                 running: true,
                 backend: backend_name.to_string(),
-                command_count: 0,
+                command_count,
             })
         }
         IpcRequest::CaptureCommand(capture) => {
@@ -416,7 +443,7 @@ async fn process_request(
 
 async fn handle_capture_command(
     capture: command_rec_shared::CaptureCommand,
-    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: &Arc<dyn command_rec_shared::HistoryStore>,
     session_tracker: &SessionTracker,
 ) -> IpcResponse {
     // Validate session ID
@@ -467,7 +494,7 @@ async fn handle_capture_command(
 
 async fn handle_search_request(
     req: command_rec_shared::SearchRequest,
-    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: &Arc<dyn command_rec_shared::HistoryStore>,
     embedding_weight: f64,
 ) -> IpcResponse {
     let query_text = req.query.clone();
@@ -507,7 +534,8 @@ async fn handle_search_request(
                 markov_transitions,
                 embedding_weight,
             };
-            let recommendations = score_candidates(candidates, &context);
+            let mut recommendations = score_candidates(candidates, &context);
+            recommendations.truncate(query.limit);
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
         }
         Err(e) => {
@@ -521,7 +549,7 @@ async fn handle_search_request(
 
 async fn handle_predict_next(
     req: command_rec_shared::PredictNext,
-    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: &Arc<dyn command_rec_shared::HistoryStore>,
 ) -> IpcResponse {
     let repo = req.repo.as_deref().unwrap_or("");
 
@@ -576,10 +604,10 @@ fn handle_import(config: &Config, shell_arg: ShellArg) {
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
 
-    // Create store
+    // Create store (no embedder needed for import)
     let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
         BackendChoice::Sqlite => {
-            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path) {
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, None) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
                     eprintln!("Failed to open SQLite database: {e}");
@@ -592,7 +620,7 @@ fn handle_import(config: &Config, shell_arg: ShellArg) {
                 .mongodb_connection_string
                 .as_deref()
                 .unwrap_or("mongodb://localhost:27017");
-            match rt.block_on(command_rec_shared::MongoDbStore::connect(conn_str, "command_rec")) {
+            match rt.block_on(command_rec_shared::MongoDbStore::connect(conn_str, &config.mongodb_database_name, None)) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
                     eprintln!("Failed to connect to MongoDB: {e}");
@@ -740,6 +768,7 @@ mod tests {
             backend: BackendChoice::Sqlite,
             sqlite_db_path: PathBuf::from("/tmp/command-rec-test.db"),
             mongodb_connection_string: None,
+            mongodb_database_name: "command_rec".to_string(),
             socket_path,
             keybinding: "ctrl-g".to_string(),
             embedding_weight: 0.0,
@@ -803,9 +832,9 @@ mod tests {
         let socket_path = dir.path().join("test.sock");
         let db_path = dir.path().join("test.db");
 
-        let store = command_rec_shared::SqliteStore::open(&db_path).unwrap();
-        let store: std::sync::Arc<Box<dyn command_rec_shared::HistoryStore>> =
-            std::sync::Arc::new(Box::new(store));
+        let store = command_rec_shared::SqliteStore::open(&db_path, None).unwrap();
+        let store: std::sync::Arc<dyn command_rec_shared::HistoryStore> =
+            std::sync::Arc::new(store);
 
         let listener = UnixListener::bind(&socket_path).unwrap();
 
@@ -848,9 +877,9 @@ mod tests {
         let socket_path = dir.path().join("test.sock");
         let db_path = dir.path().join("test.db");
 
-        let store = command_rec_shared::SqliteStore::open(&db_path).unwrap();
-        let store: std::sync::Arc<Box<dyn command_rec_shared::HistoryStore>> =
-            std::sync::Arc::new(Box::new(store));
+        let store = command_rec_shared::SqliteStore::open(&db_path, None).unwrap();
+        let store: std::sync::Arc<dyn command_rec_shared::HistoryStore> =
+            std::sync::Arc::new(store);
 
         let listener = UnixListener::bind(&socket_path).unwrap();
 
@@ -888,9 +917,9 @@ mod tests {
         let socket_path = dir.path().join("test.sock");
         let db_path = dir.path().join("test.db");
 
-        let store = command_rec_shared::SqliteStore::open(&db_path).unwrap();
-        let store: std::sync::Arc<Box<dyn command_rec_shared::HistoryStore>> =
-            std::sync::Arc::new(Box::new(store));
+        let store = command_rec_shared::SqliteStore::open(&db_path, None).unwrap();
+        let store: std::sync::Arc<dyn command_rec_shared::HistoryStore> =
+            std::sync::Arc::new(store);
 
         let listener = UnixListener::bind(&socket_path).unwrap();
 
@@ -955,16 +984,16 @@ mod tests {
         tokio::io::WriteHalf<tokio::net::UnixStream>,
         BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
         tokio::task::JoinHandle<()>,
-        Arc<Box<dyn command_rec_shared::HistoryStore>>,
+        Arc<dyn command_rec_shared::HistoryStore>,
         SessionTracker,
     ) {
         let dir = tempfile::TempDir::new().unwrap();
         let socket_path = dir.path().join("test.sock");
         let db_path = dir.path().join("test.db");
 
-        let store = command_rec_shared::SqliteStore::open(&db_path).unwrap();
-        let store: Arc<Box<dyn command_rec_shared::HistoryStore>> =
-            Arc::new(Box::new(store));
+        let store = command_rec_shared::SqliteStore::open(&db_path, None).unwrap();
+        let store: Arc<dyn command_rec_shared::HistoryStore> =
+            Arc::new(store);
         let session_tracker = new_session_tracker();
 
         let listener = UnixListener::bind(&socket_path).unwrap();

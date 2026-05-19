@@ -135,7 +135,7 @@ fn score_single(
     };
     breakdown.insert("markov".to_string(), markov_score * MARKOV_WEIGHT);
 
-    // 7. Embedding similarity: use raw backend score if available (MongoDB Atlas)
+    // 7. Embedding similarity: use raw backend score if available
     let embedding_score = candidate
         .raw_scores
         .get("embedding_similarity")

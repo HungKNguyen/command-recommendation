@@ -40,6 +40,9 @@ pub struct Config {
     #[serde(default)]
     pub mongodb_connection_string: Option<String>,
 
+    #[serde(default = "default_mongodb_database_name")]
+    pub mongodb_database_name: String,
+
     #[serde(default = "default_socket_path")]
     pub socket_path: PathBuf,
 
@@ -75,6 +78,10 @@ fn default_keybinding() -> String {
     "ctrl-g".to_string()
 }
 
+fn default_mongodb_database_name() -> String {
+    "command_rec".to_string()
+}
+
 fn default_embedding_weight() -> f64 {
     2.0
 }
@@ -89,6 +96,7 @@ impl Default for Config {
             backend: default_backend(),
             sqlite_db_path: default_sqlite_path(),
             mongodb_connection_string: None,
+            mongodb_database_name: default_mongodb_database_name(),
             socket_path: default_socket_path(),
             keybinding: default_keybinding(),
             embedding_weight: default_embedding_weight(),
@@ -211,6 +219,29 @@ embedding_weight = 3.5
 
         let config = Config::load_from(f.path()).unwrap();
         assert!((config.embedding_weight - 3.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_default_mongodb_database_name() {
+        let config = Config::default();
+        assert_eq!(config.mongodb_database_name, "command_rec");
+    }
+
+    #[test]
+    fn test_parse_toml_mongodb_database_name() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+backend = "mongodb"
+mongodb_connection_string = "mongodb://localhost:27017"
+mongodb_database_name = "my_custom_db"
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+        assert_eq!(config.mongodb_database_name, "my_custom_db");
     }
 
     #[test]

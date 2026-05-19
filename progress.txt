@@ -64,6 +64,9 @@
 - zsh `zle -M` messages auto-clear on next keypress (good for ephemeral hints)
 - bash dynamic Tab rebinding: `bind -x` for override, `bind '"\t": complete'` to restore default
 - fish `commandline -f complete` falls through to default completion from custom key binding
+- zsh POSTDISPLAY variable shows ghost text (dimmed suffix) after the buffer - ideal for inline autocomplete hints
+- Per-key `bind -x` in bash: must manually insert char via READLINE_LINE (binding replaces default behavior)
+- Ghost text via tty printf: print dimmed text + `\e[%dD` to move cursor back; readline auto-clears on next keystroke
 
 ---
 
@@ -490,4 +493,30 @@
   - fish `commandline -f complete` triggers default completion from within a custom key binding function
   - fish `set -q varname[1]` checks if an array has at least one element
   - PredictNext doesn't depend on the current CaptureCommand being processed (uses historical transitions)
+---
+
+## 2026-05-19 - US-024
+- Added prefix predictions (autocomplete-as-you-type) to all three shell plugins (zsh, bash, fish)
+- Added `debounce_ms` config option to Config (default 100ms) for configurable debounce interval
+- zsh: real-time ghost text via POSTDISPLAY - overrides `self-insert`, `backward-delete-char`, `forward-char` ZLE widgets
+- bash: per-key bindings for common chars (a-z, A-Z, 0-9, symbols) via `bind -x`, ghost text via tty printf with ANSI escapes
+- fish: per-key bindings for common chars via `bind`, ghost text via tty printf with ANSI escapes
+- All shells: query daemon with SearchRequest (limit=1), only suggest if result starts with typed prefix
+- Tab accepts prefix suggestion (priority: prefix > post-command prediction > default completion)
+- Right arrow accepts prefix suggestion when cursor is at end-of-line
+- Debounce prevents flooding daemon: zsh uses EPOCHREALTIME, bash uses date +%s%N, fish uses date +%s
+- Ghost text drawn as dimmed suffix after cursor, auto-cleared on next keystroke or acceptance
+- Updated Tab widget in all shells to handle both prefix suggestions and post-command predictions
+- All 108 tests passing (26 daemon + 82 shared), typecheck passes, shellcheck clean, zsh/bash syntax clean
+- Files changed: crates/shared/src/config.rs, crates/daemon/src/main.rs, plugins/command-rec.zsh, plugins/command-rec.bash, plugins/command-rec.fish, prd.json
+- **Learnings for future iterations:**
+  - zsh POSTDISPLAY is the ideal mechanism for ghost text - shown after buffer, supports ANSI colors
+  - zsh `zle .self-insert` calls the original built-in widget (dot prefix accesses built-in version)
+  - bash `bind -x` replaces the key binding entirely - must manually insert the character via READLINE_LINE
+  - bash ghost text via tty printf: print dimmed suffix then `\e[%dD` to move cursor back
+  - fish `commandline -i` inserts text at cursor position (equivalent of zsh `zle .self-insert`)
+  - Per-key bindings are invasive but the only way to get "as you type" behavior in bash/fish
+  - Debounce in shell scripts: zsh has `$EPOCHREALTIME` (float seconds), bash has `date +%s%N`, fish only has `date +%s` (second precision)
+  - shellcheck SC2295: expansions inside `${..#..}` need separate quoting: `${var#"$prefix"}`
+  - shellcheck SC2329: functions invoked via `zle -N` appear "never invoked" to shellcheck - disable with SC2329
 ---

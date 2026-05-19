@@ -1,5 +1,6 @@
 use crate::types::{Command, CommandCandidate, SearchQuery};
 use async_trait::async_trait;
+use std::collections::HashSet;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -51,4 +52,11 @@ pub trait HistoryStore: Send + Sync {
         repo: &str,
         from_command: &str,
     ) -> Result<Vec<Transition>, StorageError>;
+
+    /// Count the total number of stored commands.
+    async fn count_commands(&self) -> Result<u64, StorageError>;
+
+    /// Get (command_text, timestamp_rfc3339) pairs for previously imported commands.
+    /// Imported commands are identified by having an empty cwd field.
+    async fn get_imported_commands(&self) -> Result<HashSet<(String, String)>, StorageError>;
 }
