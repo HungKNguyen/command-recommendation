@@ -14,7 +14,7 @@ pub use ipc::{
     SearchResponse, Status, StatusResponse,
 };
 pub use mongodb_store::MongoDbStore;
-pub use scoring::{score_candidates, ScoringContext};
+pub use scoring::{score_candidates, transitions_to_map, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};
 pub use sqlite_store::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};

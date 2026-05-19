@@ -4,7 +4,7 @@ use std::process;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates, validate_session_id};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates, transitions_to_map, validate_session_id};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -455,13 +455,28 @@ async fn handle_search_request(
     let query_text = req.query.clone();
     let current_repo = req.repo.clone();
     let current_cwd = req.cwd.clone().unwrap_or_default();
+    let previous_command = req.previous_command.clone();
 
     let query = SearchQuery {
         query: req.query,
         repo_filter: req.repo,
         cwd_filter: req.cwd,
-        previous_command: req.previous_command,
+        previous_command: previous_command.clone(),
         limit: req.limit,
+    };
+
+    // Look up Markov transitions if previous_command is provided
+    let markov_transitions = if let Some(ref prev_cmd) = previous_command {
+        let repo = current_repo.as_deref().unwrap_or("");
+        match store.get_transitions(repo, prev_cmd).await {
+            Ok(transitions) => transitions_to_map(&transitions),
+            Err(e) => {
+                tracing::warn!("Failed to get Markov transitions: {e}");
+                std::collections::HashMap::new()
+            }
+        }
+    } else {
+        std::collections::HashMap::new()
     };
 
     match store.search_commands(&query).await {
@@ -471,6 +486,7 @@ async fn handle_search_request(
                 current_cwd,
                 query: query_text,
                 now: chrono::Utc::now(),
+                markov_transitions,
             };
             let recommendations = score_candidates(candidates, &context);
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })

@@ -40,7 +40,8 @@
 - `score_candidates()` in `scoring.rs` converts `Vec<CommandCandidate>` + `ScoringContext` → `Vec<Recommendation>`
 - Session module in `crates/shared/src/session.rs`: `generate_session_id()` for UUID v4, `validate_session_id()` for validation
 - Shell plugins must call `generate_session_id()` once on startup and include the ID in every CaptureCommand
-- Scoring weights: repo=3.0, cwd=2.0, recency=1.5, frequency=1.0, fuzzy_match=1.5
+- Scoring weights: repo=3.0, cwd=2.0, markov=2.5, recency=1.5, frequency=1.0, fuzzy_match=1.5
+- `transitions_to_map()` converts `Vec<Transition>` to `HashMap<String, u64>` for scoring
 - `HistoryStore::search_commands` returns `Vec<CommandCandidate>` (not `Vec<Recommendation>`)
 
 ---
@@ -257,4 +258,20 @@
   - Markov chain tracking was a cross-cutting feature built incrementally: schema (US-003), MongoDB (US-005), capture wiring (US-009), session isolation (US-012)
   - Transition count incrementing is tested both at storage layer and through full daemon IPC round-trip
   - Repo scoping uses empty string ("") when no repo is present, which works with both SQLite and MongoDB backends
+---
+
+## 2026-05-19 - US-014
+- Added `markov_transitions` field to `ScoringContext` (HashMap<String, u64> of to_command -> count)
+- Added `MARKOV_WEIGHT` constant (2.5) to scoring formula
+- Markov score computed as transition probability (count/total_count) * weight
+- Added `transitions_to_map()` helper to convert `Vec<Transition>` to HashMap
+- Updated `handle_search_request` to fetch transitions via `get_transitions` when `previous_command` is provided
+- Markov lookup failure is non-fatal (logs warning, uses empty map)
+- Graceful degradation: empty transitions map -> markov score is 0.0, unknown command in map -> also 0.0
+- 5 new scoring tests + 91 total tests passing, typecheck passes
+- Files changed: crates/shared/src/scoring.rs, crates/shared/src/lib.rs, crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - Adding a new signal to scoring requires: update ScoringContext struct, add weight constant, add scoring logic in score_single, update all test ScoringContext constructions
+  - `transitions_to_map()` as a separate helper keeps the scoring module independent of storage types
+  - Markov weight of 2.5 is between repo (3.0) and cwd (2.0) - strong enough to influence ranking but not dominate
 ---
