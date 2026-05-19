@@ -29,7 +29,9 @@ Before scoring can happen, we need candidates. The database does a rough search 
 
 ### How retrieval works
 
-The store **over-fetches** — it asks for twice as many results as the user requested. This gives the scoring engine a bigger pool to work with, so a command that ranked poorly in raw text search can still bubble up if it has strong repo/recency/markov signals.
+The store fetches a fixed **candidate pool** (default 200, configurable via `candidate_pool_size` in `[scoring]`) regardless of how many results the user requested. This gives the scoring engine a meaningful pool to work with — even ghost text (which only shows 1 result) gets 40 candidates scored before picking the best one.
+
+Note: repo and cwd are **not** used as database filters. The retrieval phase returns commands from all repos and directories. The scoring engine's repo_match and cwd_match signals handle ranking same-context commands higher.
 
 ### Empty query (no input yet)
 
@@ -46,13 +48,12 @@ if query.query.trim().is_empty() {
 
 `recent_commands` groups all stored commands by command text, picks the most recent occurrence of each (via `MAX(id)`), includes a frequency count, and returns them ordered by most-recently-used. The scoring engine then re-ranks these by repo match, cwd match, recency, frequency, and Markov chain — so the overlay immediately shows contextually relevant commands before you type a single character.
 
-### Non-empty query (text search)
+### Non-empty query (text search + optional vector search)
 
 ```rust
 // crates/shared/src/sqlite_store.rs — search_commands()
 
-// Over-fetch from each source for better candidate pool after merging
-let search_limit = query.limit * 2;
+let search_limit = query.candidate_pool_size;
 
 let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
     Ok(r) => r,
@@ -63,9 +64,7 @@ let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
 };
 
 #[cfg(feature = "neural-embeddings")]
-let vec_results = SqliteStore::usearch_search_inner(
-    &conn, &query, search_limit, &embedder, &vector_index
-)?;
+let vec_results = SqliteStore::vec_search(&conn, &query, search_limit, &embedder)?;
 ```
 
 If both text and vector results exist, they're **merged by command text** — if the same command appears in both, their raw scores are combined into one candidate:
@@ -338,7 +337,7 @@ This is the only signal that requires the `neural-embeddings` feature flag. It u
 
 Why this matters: text search can't find `docker compose up` when you type "start containers." Embedding similarity can, because the model understands semantic meaning.
 
-The embedding is computed at **storage time** (when a command is captured) and at **query time** (when you search). The USearch HNSW index does fast approximate nearest-neighbor lookup to find the most similar stored commands.
+The embedding is computed at **storage time** (when a command is captured) and at **query time** (when you search). The sqlite-vec virtual table (`vec_commands`) does approximate nearest-neighbor lookup using cosine distance to find the most similar stored commands.
 
 **Default weight:** 2.0
 

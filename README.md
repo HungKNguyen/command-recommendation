@@ -132,6 +132,7 @@ fuzzy_match_weight = 1.5        # Boost for fuzzy text match against query
 markov_weight = 2.5             # Boost for Markov chain (command sequence) match
 embedding_weight = 2.0          # Boost for embedding similarity (neural-embeddings only)
 recency_half_life_hours = 24.0  # How fast recency decays (lower = faster decay)
+candidate_pool_size = 200       # Candidates fetched from DB before scoring (all modes)
 
 # Data retention — automatic cleanup of old commands.
 [retention]
@@ -156,7 +157,7 @@ Zero-setup, fully offline. Stores everything in a single file. Supports:
 - FTS5 full-text search
 - Heuristic scoring (repo, cwd, recency, frequency, fuzzy match)
 - Markov chain sequence prediction
-- HNSW vector search via USearch (with `neural-embeddings` feature)
+- Vector search via sqlite-vec (with `neural-embeddings` feature)
 
 ### MongoDB
 
@@ -212,6 +213,7 @@ Build with `--features neural-embeddings` to enable semantic search on both back
 
 - **Model**: `sentence-transformers/all-MiniLM-L6-v2` (384-dim embeddings)
 - **Framework**: Candle (pure Rust, no Python/ONNX needed)
+- **SQLite vector index**: sqlite-vec (vec0 virtual table, stored inside the database file)
 - **First-run download**: ~91MB model weights, cached in `~/.cache/huggingface/hub/`
 - **Latency**: ~5-15ms per embedding on CPU
 - **Binary size**: +5-15MB

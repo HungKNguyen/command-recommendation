@@ -32,6 +32,8 @@ pub struct SearchQuery {
     pub previous_command: Option<String>,
     /// Maximum number of results to return.
     pub limit: usize,
+    /// Number of candidates to fetch from the database before scoring.
+    pub candidate_pool_size: usize,
 }
 
 /// A scored command recommendation.

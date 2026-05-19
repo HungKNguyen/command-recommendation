@@ -24,7 +24,8 @@ candle-nn = { version = "0.10", optional = true }
 candle-transformers = { version = "0.10", optional = true }
 hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optional = true }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
-usearch = { version = "2.25", optional = true }
+sqlite-vec = { version = "0.1", optional = true }
+zerocopy = { version = "0.7", features = ["derive"], optional = true }
 
 [features]
 default = []
@@ -34,7 +35,8 @@ neural-embeddings = [
     "candle-transformers",
     "hf-hub",
     "tokenizers",
-    "usearch",
+    "sqlite-vec",
+    "zerocopy",
 ]
 accelerate = [
     "candle-core/accelerate",

@@ -535,6 +535,7 @@ async fn handle_search_request(
         cwd_filter: req.cwd,
         previous_command: previous_command.clone(),
         limit: req.limit,
+        candidate_pool_size: scoring_weights.candidate_pool_size,
     };
 
     // Look up Markov transitions if previous_command is provided
@@ -1216,14 +1217,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_request_with_repo_filter() {
+    async fn test_search_returns_cross_repo_commands() {
         let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
 
         // Capture commands in different repos
         send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-1", Some("/repo-a"))).await;
         send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo-b"))).await;
 
-        // Search with repo filter
+        // Search with repo context — DB returns all, scoring ranks same-repo higher
         let req = IpcRequest::SearchRequest(SearchRequest {
             query: "cargo".to_string(),
             repo: Some("/repo-a".to_string()),
@@ -1235,10 +1236,9 @@ mod tests {
 
         match resp {
             IpcResponse::SearchResponse(sr) => {
-                // Should only find commands from repo-a
-                for rec in &sr.recommendations {
-                    assert_eq!(rec.command, "cargo build", "should only return repo-a commands");
-                }
+                assert_eq!(sr.recommendations.len(), 2, "should return commands from both repos");
+                // Same-repo command should be ranked first due to repo_match scoring signal
+                assert_eq!(sr.recommendations[0].command, "cargo build");
             }
             other => panic!("expected SearchResponse, got {:?}", other),
         }

@@ -180,25 +180,14 @@ impl MongoDbStore {
         let query_embedding_bson: Vec<Bson> =
             query_embedding.into_iter().map(|v| Bson::Double(v as f64)).collect();
 
-        let mut vector_search_doc = doc! {
+        // No repo/cwd filtering — the scoring engine handles ranking instead.
+        let vector_search_doc = doc! {
             "index": "embedding_index",
             "path": "embedding",
             "queryVector": query_embedding_bson,
             "numCandidates": (limit as i64) * 10,
             "limit": limit as i64,
         };
-
-        // Add filter for repo/cwd if provided
-        let mut filter = Document::new();
-        if let Some(ref repo) = query.repo_filter {
-            filter.insert("repo", repo);
-        }
-        if let Some(ref cwd) = query.cwd_filter {
-            filter.insert("cwd", cwd);
-        }
-        if !filter.is_empty() {
-            vector_search_doc.insert("filter", filter);
-        }
 
         let pipeline = vec![
             doc! { "$vectorSearch": vector_search_doc },
@@ -282,16 +271,11 @@ impl MongoDbStore {
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         use futures_util::StreamExt;
 
-        let mut filter = doc! {
+        // No repo/cwd filtering — the scoring engine handles ranking by
+        // repo_match and cwd_match signals instead.
+        let filter = doc! {
             "$text": { "$search": &query.query }
         };
-
-        if let Some(ref repo) = query.repo_filter {
-            filter.insert("repo", repo);
-        }
-        if let Some(ref cwd) = query.cwd_filter {
-            filter.insert("cwd", cwd);
-        }
 
         let pipeline = vec![
             doc! { "$match": &filter },
@@ -349,8 +333,7 @@ impl HistoryStore for MongoDbStore {
         &self,
         query: &SearchQuery,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
-        // Over-fetch from each source for better candidate pool after merging
-        let search_limit = query.limit * 2;
+        let search_limit = query.candidate_pool_size;
 
         // Empty query: return recent commands (no text search needed)
         if query.query.trim().is_empty() {

@@ -12,14 +12,12 @@ use crate::types::{Command, CommandCandidate, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
 ///
-/// When built with `neural-embeddings`, also maintains a USearch HNSW index
-/// for fast approximate nearest neighbor vector search alongside FTS5.
+/// When built with `neural-embeddings`, also maintains a sqlite-vec virtual
+/// table for fast approximate nearest neighbor vector search alongside FTS5.
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     #[cfg(feature = "neural-embeddings")]
     embedder: Option<Arc<dyn Embedder>>,
-    #[cfg(feature = "neural-embeddings")]
-    vector_index: Arc<Mutex<Option<usearch::Index>>>,
 }
 
 impl SqliteStore {
@@ -27,6 +25,9 @@ impl SqliteStore {
     pub fn open(path: &Path, embedder: Option<Arc<dyn Embedder>>) -> Result<Self, StorageError> {
         #[cfg(not(feature = "neural-embeddings"))]
         let _ = embedder;
+
+        #[cfg(feature = "neural-embeddings")]
+        Self::register_vec_extension();
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -41,18 +42,17 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             #[cfg(feature = "neural-embeddings")]
             embedder,
-            #[cfg(feature = "neural-embeddings")]
-            vector_index: Arc::new(Mutex::new(None)),
         };
         store.run_migrations()?;
-        #[cfg(feature = "neural-embeddings")]
-        store.init_vector_index()?;
         Ok(store)
     }
 
     /// Open an in-memory database (useful for tests).
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, StorageError> {
+        #[cfg(feature = "neural-embeddings")]
+        Self::register_vec_extension();
+
         let conn = Connection::open_in_memory()
             .map_err(|e| StorageError::Connection(format!("failed to open in-memory db: {e}")))?;
 
@@ -60,8 +60,6 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             #[cfg(feature = "neural-embeddings")]
             embedder: None,
-            #[cfg(feature = "neural-embeddings")]
-            vector_index: Arc::new(Mutex::new(None)),
         };
         store.run_migrations()?;
         Ok(store)
@@ -121,99 +119,39 @@ impl SqliteStore {
         )
         .map_err(|e| StorageError::Database(format!("migration failed: {e}")))?;
 
-        // Add embedding column if neural-embeddings feature is enabled
+        // Create sqlite-vec virtual table for vector search
         #[cfg(feature = "neural-embeddings")]
         {
-            // Add embedding column if it doesn't exist
-            let has_embedding: bool = conn
-                .prepare("SELECT COUNT(*) FROM pragma_table_info('commands') WHERE name = 'embedding'")
-                .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
-                .map(|c| c > 0)
-                .unwrap_or(false);
-            if !has_embedding {
-                conn.execute_batch("ALTER TABLE commands ADD COLUMN embedding BLOB")
-                    .map_err(|e| StorageError::Database(format!("failed to add embedding column: {e}")))?;
-            }
-        }
+            conn.execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS vec_commands USING vec0(
+                    command_id INTEGER PRIMARY KEY,
+                    embedding float[384] distance_metric=cosine
+                );
 
-        Ok(())
-    }
-
-    /// Initialize the USearch HNSW vector index from existing embeddings in SQLite.
-    #[cfg(feature = "neural-embeddings")]
-    fn init_vector_index(&self) -> Result<(), StorageError> {
-        if self.embedder.is_none() {
-            return Ok(());
-        }
-
-        let dim = self.embedder.as_ref().unwrap().dimension();
-        let conn = self.conn.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
-
-        let index = usearch::new_index(&usearch::IndexOptions {
-            dimensions: dim,
-            metric: usearch::MetricKind::Cos,
-            quantization: usearch::ScalarKind::F32,
-            ..Default::default()
-        })
-        .map_err(|e| StorageError::Database(format!("failed to create USearch index: {e}")))?;
-
-        // Pre-count and reserve capacity once
-        let total: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM commands WHERE embedding IS NOT NULL",
-                [],
-                |r| r.get(0),
+                CREATE TRIGGER IF NOT EXISTS commands_vec_delete AFTER DELETE ON commands BEGIN
+                    DELETE FROM vec_commands WHERE command_id = old.id;
+                END;"
             )
-            .map_err(map_db_err)?;
-
-        if total > 0 {
-            if let Err(e) = index.reserve(total as usize) {
-                tracing::warn!("Failed to reserve USearch capacity during init: {e}");
-            }
+            .map_err(|e| StorageError::Database(format!("vec_commands migration failed: {e}")))?;
         }
-
-        // Load existing embeddings from SQLite into the index
-        let mut stmt = conn
-            .prepare("SELECT id, embedding FROM commands WHERE embedding IS NOT NULL")
-            .map_err(map_db_err)?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                let blob: Vec<u8> = row.get(1)?;
-                Ok((id, blob))
-            })
-            .map_err(map_db_err)?;
-
-        let mut count = 0u64;
-        for row in rows {
-            let (id, blob) = row.map_err(map_db_err)?;
-            // Blob is raw f32 bytes
-            if blob.len() == dim * 4 {
-                let floats: Vec<f32> = blob
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                if let Err(e) = index.add(id as u64, &floats) {
-                    tracing::warn!("Failed to add embedding to USearch index during init: {e}");
-                }
-                count += 1;
-            }
-        }
-
-        if count > 0 {
-            tracing::info!("Loaded {count} embeddings into USearch HNSW index");
-        }
-
-        let mut idx = self.vector_index.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
-        *idx = Some(index);
 
         Ok(())
     }
+
+    /// Register the sqlite-vec extension (must be called before opening any connection).
+    #[cfg(feature = "neural-embeddings")]
+    fn register_vec_extension() {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            unsafe {
+                rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute(
+                    sqlite_vec::sqlite3_vec_init as *const (),
+                )));
+            }
+        });
+    }
+
 }
 
 impl SqliteStore {
@@ -297,44 +235,24 @@ impl SqliteStore {
         //   - best_rank (MIN(rank) — best FTS5 score, lower = better)
         // The outer query joins back to `commands` on latest_id to get correct
         // cwd, repo, exit_code, session_id from the most recent occurrence.
-        let mut sub_where = String::from("commands_fts MATCH ?1");
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
-            vec![Box::new(fts_query)];
-        let mut param_idx = 2;
+        // No repo/cwd filtering at the DB level — the scoring engine handles
+        // ranking by repo_match and cwd_match signals instead.
+        let sql = "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
+                          latest.exit_code, latest.session_id, sub.best_rank, sub.freq
+                   FROM (
+                       SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank
+                       FROM commands_fts f
+                       JOIN commands c ON c.id = f.rowid
+                       WHERE commands_fts MATCH ?1
+                       GROUP BY c.command
+                   ) sub
+                   JOIN commands latest ON latest.id = sub.latest_id
+                   ORDER BY sub.best_rank
+                   LIMIT ?2";
 
-        if let Some(ref repo) = query.repo_filter {
-            sub_where.push_str(&format!(" AND c.repo = ?{param_idx}"));
-            param_values.push(Box::new(repo.clone()));
-            param_idx += 1;
-        }
-        if let Some(ref cwd) = query.cwd_filter {
-            sub_where.push_str(&format!(" AND c.cwd = ?{param_idx}"));
-            param_values.push(Box::new(cwd.clone()));
-            param_idx += 1;
-        }
-
-        let sql = format!(
-            "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
-                    latest.exit_code, latest.session_id, sub.best_rank, sub.freq
-             FROM (
-                 SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank
-                 FROM commands_fts f
-                 JOIN commands c ON c.id = f.rowid
-                 WHERE {sub_where}
-                 GROUP BY c.command
-             ) sub
-             JOIN commands latest ON latest.id = sub.latest_id
-             ORDER BY sub.best_rank
-             LIMIT ?{param_idx}"
-        );
-        param_values.push(Box::new(limit as i64));
-
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
         let rows = stmt
-            .query_map(params_refs.as_slice(), |row| {
+            .query_map(params![fts_query, limit as i64], |row| {
                 let cmd: String = row.get(0)?;
                 let cwd: String = row.get(1)?;
                 let repo: Option<String> = row.get(2)?;
@@ -373,75 +291,67 @@ impl SqliteStore {
         Ok(results)
     }
 
+    /// Vector search using sqlite-vec's vec0 virtual table.
     #[cfg(feature = "neural-embeddings")]
-    fn usearch_search_inner(
+    fn vec_search(
         conn: &Connection,
         query: &SearchQuery,
         limit: usize,
         embedder: &Option<Arc<dyn Embedder>>,
-        vector_index: &Arc<Mutex<Option<usearch::Index>>>,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         let emb = match embedder.as_ref() {
             Some(e) => e,
             None => return Ok(Vec::new()),
         };
 
-        let idx_guard = vector_index.lock().map_err(|e| {
-            StorageError::Database(format!("lock poisoned: {e}"))
-        })?;
-        let index = match idx_guard.as_ref() {
-            Some(i) if i.size() > 0 => i,
-            _ => return Ok(Vec::new()),
-        };
-
         let query_embedding = emb.embed(&query.query).map_err(|e| {
             StorageError::Database(format!("failed to embed query: {e}"))
         })?;
+        let query_bytes = zerocopy::AsBytes::as_bytes(query_embedding.as_slice());
 
-        let search_result = index.search(&query_embedding, limit).map_err(|e| {
-            StorageError::Database(format!("USearch search failed: {e}"))
-        })?;
+        let sql = "SELECT v.command_id, v.distance, c.command, c.cwd, c.repo,
+                          c.timestamp, c.exit_code, c.session_id
+                   FROM vec_commands v
+                   JOIN commands c ON c.id = v.command_id
+                   WHERE v.embedding MATCH ?1 AND k = ?2";
+
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![query_bytes, limit as i64], |row| {
+                let distance: f64 = row.get(1)?;
+                Ok((
+                    row.get::<_, String>(2)?,         // command
+                    row.get::<_, String>(3)?,         // cwd
+                    row.get::<_, Option<String>>(4)?, // repo
+                    row.get::<_, String>(5)?,         // timestamp
+                    row.get::<_, i32>(6)?,            // exit_code
+                    row.get::<_, String>(7)?,         // session_id
+                    distance,
+                ))
+            })
+            .map_err(map_db_err)?;
 
         let mut results = Vec::new();
-        for i in 0..search_result.keys.len() {
-            let row_id = search_result.keys[i] as i64;
-            let distance = search_result.distances[i];
-            // Convert cosine distance to similarity (1 - distance)
-            let similarity = 1.0 - distance as f64;
-
-            // Fetch the full command record by rowid
-            let row = conn.query_row(
-                "SELECT command, cwd, repo, timestamp, exit_code, session_id FROM commands WHERE id = ?1",
-                params![row_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i32>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
+        for row in rows {
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, distance) =
+                row.map_err(map_db_err)?;
+            let timestamp: DateTime<Utc> = ts_str
+                .parse()
+                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+            let similarity = 1.0 - distance;
+            let mut raw_scores = HashMap::new();
+            raw_scores.insert("embedding_similarity".to_string(), similarity);
+            results.push(CommandCandidate {
+                command: Command {
+                    command: cmd,
+                    cwd,
+                    repo,
+                    timestamp,
+                    exit_code,
+                    session_id,
                 },
-            );
-
-            if let Ok((cmd, cwd, repo, ts_str, exit_code, session_id)) = row {
-                if let Ok(timestamp) = ts_str.parse::<DateTime<Utc>>() {
-                    let mut raw_scores = HashMap::new();
-                    raw_scores.insert("embedding_similarity".to_string(), similarity);
-                    results.push(CommandCandidate {
-                        command: Command {
-                            command: cmd,
-                            cwd,
-                            repo,
-                            timestamp,
-                            exit_code,
-                            session_id,
-                        },
-                        raw_scores,
-                    });
-                }
-            }
+                raw_scores,
+            });
         }
 
         Ok(results)
@@ -459,8 +369,6 @@ impl HistoryStore for SqliteStore {
         let command = command.clone();
         #[cfg(feature = "neural-embeddings")]
         let embedder = self.embedder.clone();
-        #[cfg(feature = "neural-embeddings")]
-        let vector_index = self.vector_index.clone();
 
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| {
@@ -473,13 +381,9 @@ impl HistoryStore for SqliteStore {
                     emb.embed(&command.command).ok()
                 });
 
-                let embedding_blob: Option<Vec<u8>> = embedding.as_ref().map(|v| {
-                    v.iter().flat_map(|f| f.to_le_bytes()).collect()
-                });
-
                 conn.execute(
-                    "INSERT INTO commands (command, cwd, repo, timestamp, exit_code, session_id, embedding)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO commands (command, cwd, repo, timestamp, exit_code, session_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         command.command,
                         command.cwd,
@@ -487,26 +391,18 @@ impl HistoryStore for SqliteStore {
                         command.timestamp.to_rfc3339(),
                         command.exit_code,
                         command.session_id,
-                        embedding_blob,
                     ],
                 )
                 .map_err(map_db_err)?;
 
                 if let Some(ref emb_vec) = embedding {
-                    if let Ok(idx_guard) = vector_index.lock() {
-                        if let Some(ref index) = *idx_guard {
-                            let last_id = conn.last_insert_rowid();
-                            if index.size() >= index.capacity() {
-                                let new_cap = (index.capacity() * 2).max(1024);
-                                if let Err(e) = index.reserve(new_cap) {
-                                    tracing::warn!("Failed to reserve USearch capacity: {e}");
-                                }
-                            }
-                            if let Err(e) = index.add(last_id as u64, emb_vec.as_slice()) {
-                                tracing::warn!("Failed to add embedding to USearch index: {e}");
-                            }
-                        }
-                    }
+                    let last_id = conn.last_insert_rowid();
+                    let bytes = zerocopy::AsBytes::as_bytes(emb_vec.as_slice());
+                    conn.execute(
+                        "INSERT INTO vec_commands(command_id, embedding) VALUES (?1, ?2)",
+                        params![last_id, bytes],
+                    )
+                    .map_err(map_db_err)?;
                 }
             }
 
@@ -539,16 +435,13 @@ impl HistoryStore for SqliteStore {
         let query = query.clone();
         #[cfg(feature = "neural-embeddings")]
         let embedder = self.embedder.clone();
-        #[cfg(feature = "neural-embeddings")]
-        let vector_index = self.vector_index.clone();
 
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| {
                 StorageError::Database(format!("lock poisoned: {e}"))
             })?;
 
-            // Over-fetch from each source for better candidate pool after merging
-            let search_limit = query.limit * 2;
+            let search_limit = query.candidate_pool_size;
 
             // Empty query: return recent commands (no text search needed)
             if query.query.trim().is_empty() {
@@ -564,7 +457,7 @@ impl HistoryStore for SqliteStore {
             };
 
             #[cfg(feature = "neural-embeddings")]
-            let vec_results = SqliteStore::usearch_search_inner(&conn, &query, search_limit, &embedder, &vector_index)?;
+            let vec_results = SqliteStore::vec_search(&conn, &query, search_limit, &embedder)?;
             #[cfg(not(feature = "neural-embeddings"))]
             let vec_results: Vec<CommandCandidate> = Vec::new();
 
@@ -911,6 +804,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -919,7 +813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_commands_with_filters() {
+    async fn test_search_returns_cross_repo_commands() {
         let store = SqliteStore::open_in_memory().unwrap();
 
         store
@@ -931,17 +825,21 @@ mod tests {
             .await
             .unwrap();
 
+        // repo_filter is set, but DB no longer filters — both repos returned
         let query = SearchQuery {
             query: "cargo".to_string(),
             repo_filter: Some("/project".to_string()),
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command.command, "cargo build");
+        assert_eq!(results.len(), 2);
+        let commands: Vec<&str> = results.iter().map(|r| r.command.command.as_str()).collect();
+        assert!(commands.contains(&"cargo build"));
+        assert!(commands.contains(&"cargo test"));
     }
 
     #[tokio::test]
@@ -1045,6 +943,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1055,7 +954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fts5_search_with_repo_filter() {
+    async fn test_fts5_search_no_repo_filter() {
         let store = SqliteStore::open_in_memory().unwrap();
 
         store
@@ -1067,21 +966,22 @@ mod tests {
             .await
             .unwrap();
 
+        // repo_filter is set but DB does not filter — both repos returned
         let query = SearchQuery {
             query: "cargo".to_string(),
             repo_filter: Some("/repo-a".to_string()),
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command.command, "cargo build");
+        assert_eq!(results.len(), 2);
     }
 
     #[tokio::test]
-    async fn test_fts5_search_with_cwd_filter() {
+    async fn test_fts5_search_no_cwd_filter() {
         let store = SqliteStore::open_in_memory().unwrap();
 
         store
@@ -1093,17 +993,18 @@ mod tests {
             .await
             .unwrap();
 
+        // cwd_filter is set but DB does not filter — both cwds returned
         let query = SearchQuery {
             query: "npm".to_string(),
             repo_filter: None,
             cwd_filter: Some("/home/user/web".to_string()),
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command.command, "npm install");
+        assert_eq!(results.len(), 2);
     }
 
     #[tokio::test]
@@ -1125,6 +1026,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1146,6 +1048,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1190,10 +1093,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fts5_overfetch_limit() {
+    async fn test_candidate_pool_size() {
         let store = SqliteStore::open_in_memory().unwrap();
 
-        for i in 0..20 {
+        for i in 0..50 {
             store
                 .save_command(&make_command(
                     &format!("cargo test-{i}"),
@@ -1205,18 +1108,31 @@ mod tests {
                 .unwrap();
         }
 
+        // Pool size 15: should return at most 15 candidates regardless of limit
         let query = SearchQuery {
             query: "cargo".to_string(),
             repo_filter: None,
             cwd_filter: None,
             previous_command: None,
             limit: 5,
+            candidate_pool_size: 15,
         };
 
-        // Store over-fetches (limit * 2) for better candidate pool;
-        // final truncation to query.limit happens in the daemon after scoring.
         let results = store.search_commands(&query).await.unwrap();
-        assert_eq!(results.len(), 10); // 5 * 2 = 10 over-fetch
+        assert_eq!(results.len(), 15);
+
+        // Pool size 200: returns all 50 (pool is larger than available commands)
+        let query2 = SearchQuery {
+            query: "cargo".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 1,
+            candidate_pool_size: 200,
+        };
+
+        let results2 = store.search_commands(&query2).await.unwrap();
+        assert_eq!(results2.len(), 50);
     }
 
     #[tokio::test]
@@ -1303,6 +1219,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1346,6 +1263,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1379,6 +1297,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1412,6 +1331,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1454,6 +1374,7 @@ mod tests {
             cwd_filter: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: 200,
         };
 
         let results = store.search_commands(&query).await.unwrap();

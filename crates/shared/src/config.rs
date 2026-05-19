@@ -43,6 +43,11 @@ pub struct ScoringWeights {
     pub embedding_weight: f64,
     #[serde(default = "default_recency_half_life_hours")]
     pub recency_half_life_hours: f64,
+    /// Number of candidates to fetch from the database before scoring.
+    /// A larger pool gives the scoring engine more to work with but costs
+    /// more retrieval time. Applied regardless of the requested result limit.
+    #[serde(default = "default_candidate_pool_size")]
+    pub candidate_pool_size: usize,
 }
 
 impl Default for ScoringWeights {
@@ -56,6 +61,7 @@ impl Default for ScoringWeights {
             markov_weight: default_markov_weight(),
             embedding_weight: default_embedding_weight(),
             recency_half_life_hours: default_recency_half_life_hours(),
+            candidate_pool_size: default_candidate_pool_size(),
         }
     }
 }
@@ -175,6 +181,7 @@ fn default_fuzzy_match_weight() -> f64 { 1.5 }
 fn default_markov_weight() -> f64 { 2.5 }
 fn default_embedding_weight() -> f64 { 2.0 }
 fn default_recency_half_life_hours() -> f64 { 24.0 }
+fn default_candidate_pool_size() -> usize { 200 }
 
 fn default_max_commands() -> u64 { 50_000 }
 fn default_max_age_days() -> u64 { 365 }
