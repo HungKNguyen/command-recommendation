@@ -160,3 +160,353 @@ fi
 if [[ -z "${precmd_functions[(r)_command_rec_precmd]}" ]]; then
     precmd_functions+=(_command_rec_precmd)
 fi
+
+# ---------------------------------------------------------------------------
+# Ctrl-G overlay: interactive fuzzy search of command history
+# ---------------------------------------------------------------------------
+
+# Send a query to daemon and return the response (synchronous, bidirectional).
+_command_rec_query() {
+    local json="$1"
+
+    if command -v socat >/dev/null 2>&1; then
+        printf '%s\n' "$json" | socat -t 2 - UNIX-CONNECT:"$COMMAND_REC_SOCKET" 2>/dev/null
+        return $?
+    fi
+
+    if zmodload zsh/net/socket 2>/dev/null; then
+        local fd
+        if zsocket "$COMMAND_REC_SOCKET" 2>/dev/null; then
+            fd=$REPLY
+            printf '%s\n' "$json" >&"$fd"
+            local response=""
+            read -r -t 2 -u "$fd" response 2>/dev/null
+            exec {fd}>&-
+            printf '%s' "$response"
+            return 0
+        fi
+        return 1
+    fi
+
+    if command -v perl >/dev/null 2>&1; then
+        printf '%s\n' "$json" | perl -e '
+            use IO::Socket::UNIX;
+            my $sock = IO::Socket::UNIX->new(
+                Type => SOCK_STREAM,
+                Peer => $ARGV[0],
+            ) or exit 1;
+            while (<STDIN>) { print $sock $_; }
+            $sock->shutdown(1);
+            my $resp = <$sock>;
+            print $resp;
+            $sock->close();
+        ' "$COMMAND_REC_SOCKET" 2>/dev/null
+        return $?
+    fi
+
+    return 1
+}
+
+# Parse SearchResponse JSON into tab-separated lines:
+#   command<TAB>score<TAB>repo<TAB>relative_time
+_command_rec_parse_search_response() {
+    local response="$1"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+from datetime import datetime, timezone
+try:
+    data = json.loads(sys.argv[1])
+    if data.get("type") != "SearchResponse":
+        sys.exit(0)
+    now = datetime.now(timezone.utc)
+    for rec in data.get("recommendations", []):
+        cmd = rec.get("command", "")
+        score = rec.get("score", 0)
+        repo = rec.get("repo") or ""
+        ts = rec.get("timestamp") or ""
+        rel = ""
+        if ts:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                secs = int((now - dt).total_seconds())
+                if secs < 0:
+                    rel = "just now"
+                elif secs < 60:
+                    rel = "just now"
+                elif secs < 3600:
+                    rel = str(secs // 60) + "m ago"
+                elif secs < 86400:
+                    rel = str(secs // 3600) + "h ago"
+                else:
+                    rel = str(secs // 86400) + "d ago"
+            except Exception:
+                pass
+        print(cmd + "\t" + str(round(score, 1)) + "\t" + repo + "\t" + rel)
+except Exception:
+    pass
+' "$response" 2>/dev/null
+        return $?
+    fi
+
+    if command -v perl >/dev/null 2>&1; then
+        perl -e '
+            use JSON::PP;
+            eval {
+                my $data = decode_json($ARGV[0]);
+                return unless ($data->{type} // "") eq "SearchResponse";
+                for my $rec (@{$data->{recommendations} // []}) {
+                    my $cmd = $rec->{command} // "";
+                    my $score = sprintf("%.1f", $rec->{score} // 0);
+                    print "$cmd\t$score\t\t\n";
+                }
+            };
+        ' "$response" 2>/dev/null
+        return $?
+    fi
+
+    return 1
+}
+
+# Internal arrays populated by _command_rec_overlay_fetch.
+typeset -ga _crec_cmds _crec_scores _crec_repos _crec_times
+
+# Fetch search results from the daemon into the _crec_* arrays.
+_command_rec_overlay_fetch() {
+    local q="$1"
+    _crec_cmds=()
+    _crec_scores=()
+    _crec_repos=()
+    _crec_times=()
+
+    local cwd="$PWD"
+    local repo
+    repo="$(_command_rec_git_repo)"
+
+    local escaped_q escaped_cwd repo_json
+    escaped_q="$(_command_rec_json_escape "$q")"
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    else
+        repo_json="null"
+    fi
+
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":20}"
+
+    local response
+    response="$(_command_rec_query "$request")"
+    [[ -z "$response" ]] && return
+
+    local parsed
+    parsed="$(_command_rec_parse_search_response "$response")"
+    [[ -z "$parsed" ]] && return
+
+    local line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        # Split on tab (zsh parameter expansion flag)
+        # shellcheck disable=SC2296
+        local -a parts=("${(@s/	/)line}")
+        _crec_cmds+=("${parts[1]}")
+        _crec_scores+=("${parts[2]}")
+        _crec_repos+=("${parts[3]}")
+        _crec_times+=("${parts[4]}")
+    done <<< "$parsed"
+}
+
+# Render the overlay to the alternate screen buffer.
+_command_rec_overlay_render() {
+    local query="$1"
+    local selected="$2"
+    local term_lines="${LINES:-24}"
+    local term_cols="${COLUMNS:-80}"
+
+    local current_repo
+    current_repo="$(_command_rec_git_repo)"
+
+    # Clear screen, cursor to top
+    printf '\e[2J\e[H' >/dev/tty
+
+    # Header
+    printf '\e[1;36m command-rec \e[0;2m  Type to search | \xe2\x86\x91\xe2\x86\x93 navigate | Enter select | Esc cancel\e[0m\n' >/dev/tty
+    printf '\e[36m> \e[0m%s\e[K\n' "$query" >/dev/tty
+
+    # Divider
+    local i
+    printf '\e[2m' >/dev/tty
+    for (( i = 0; i < term_cols; i++ )); do
+        printf '\xe2\x94\x80' >/dev/tty
+    done
+    printf '\e[0m\n' >/dev/tty
+
+    if (( ${#_crec_cmds[@]} == 0 )); then
+        printf '\e[2m  No results\e[0m\n' >/dev/tty
+        return
+    fi
+
+    local max_display=$((term_lines - 6))
+    (( max_display < 3 )) && max_display=3
+
+    local idx
+    for (( idx = 1; idx <= ${#_crec_cmds[@]} && idx <= max_display; idx++ )); do
+        local cmd="${_crec_cmds[$idx]}"
+        local repo="${_crec_repos[$idx]}"
+        local ts="${_crec_times[$idx]}"
+
+        # Build metadata suffix
+        local meta=""
+        if [[ -n "$repo" && "$repo" != "$current_repo" ]]; then
+            local repo_name="${repo##*/}"
+            meta+=" \e[33m[$repo_name]\e[0m"
+        fi
+        if [[ -n "$ts" ]]; then
+            meta+=" \e[2m$ts\e[0m"
+        fi
+
+        # Truncate command if too long
+        local max_cmd_len=$((term_cols - 30))
+        (( max_cmd_len < 20 )) && max_cmd_len=20
+        if (( ${#cmd} > max_cmd_len )); then
+            cmd="${cmd:0:$((max_cmd_len - 3))}..."
+        fi
+
+        if (( idx - 1 == selected )); then
+            printf '\e[7m  %s  \e[0m%b\n' "$cmd" "$meta" >/dev/tty
+        else
+            printf '  %s  %b\n' "$cmd" "$meta" >/dev/tty
+        fi
+    done
+
+    # Footer
+    printf '\n\e[2m  %d result(s)\e[0m\n' "${#_crec_cmds[@]}" >/dev/tty
+}
+
+# The ZLE widget that opens the Ctrl-G overlay.
+_command_rec_overlay_widget() {
+    _command_rec_ensure_daemon || { zle reset-prompt; return; }
+
+    local query=""
+    local selected=0
+    local result_cmd=""
+
+    # Save terminal state
+    local saved_stty
+    saved_stty="$(stty -g 2>/dev/null)"
+
+    # Switch to alternate screen, hide cursor
+    printf '\e[?1049h\e[?25l' >/dev/tty
+
+    # Initial search (empty query returns recent/frequent commands)
+    _command_rec_overlay_fetch ""
+    _command_rec_overlay_render "$query" "$selected"
+
+    # Input loop
+    while true; do
+        local char=""
+        read -r -k 1 char 2>/dev/null </dev/tty
+
+        case "$char" in
+            $'\e')
+                # Escape or start of escape sequence
+                local char2=""
+                read -r -k 1 -t 0.05 char2 2>/dev/null </dev/tty
+                if [[ -z "$char2" ]]; then
+                    # Plain Escape - cancel
+                    break
+                elif [[ "$char2" == "[" ]]; then
+                    local char3=""
+                    read -r -k 1 -t 0.05 char3 2>/dev/null </dev/tty
+                    case "$char3" in
+                        A) (( selected > 0 )) && (( selected-- )) ;;
+                        B) (( selected < ${#_crec_cmds[@]} - 1 )) && (( selected++ )) ;;
+                    esac
+                fi
+                ;;
+            $'\n'|$'\r')
+                if (( ${#_crec_cmds[@]} > 0 && selected < ${#_crec_cmds[@]} )); then
+                    result_cmd="${_crec_cmds[$((selected + 1))]}"
+                fi
+                break
+                ;;
+            $'\x7f'|$'\b')
+                if [[ -n "$query" ]]; then
+                    query="${query%?}"
+                    selected=0
+                    _command_rec_overlay_fetch "$query"
+                fi
+                ;;
+            $'\x03')
+                break
+                ;;
+            [[:print:]]|' ')
+                query+="$char"
+                selected=0
+                _command_rec_overlay_fetch "$query"
+                ;;
+        esac
+
+        _command_rec_overlay_render "$query" "$selected"
+    done
+
+    # Restore: show cursor, leave alternate screen
+    printf '\e[?25h\e[?1049l' >/dev/tty
+
+    # Restore stty if it was changed
+    [[ -n "$saved_stty" ]] && stty "$saved_stty" 2>/dev/null
+
+    # Insert selected command into the prompt (ZLE variables)
+    if [[ -n "$result_cmd" ]]; then
+        # shellcheck disable=SC2034
+        LBUFFER="$result_cmd"
+        # shellcheck disable=SC2034
+        RBUFFER=""
+    fi
+
+    zle reset-prompt
+}
+
+# Register the ZLE widget
+zle -N _command_rec_overlay_widget
+
+# Convert a keybinding string like "ctrl-g" to a zsh key sequence like "^G".
+_command_rec_parse_keybinding() {
+    local kb="${1:l}"
+    case "$kb" in
+        ctrl-[a-z])
+            # shellcheck disable=SC2034,SC2296
+            local letter="${kb##ctrl-}"
+            # zsh (U) flag for uppercase
+            # shellcheck disable=SC2296
+            printf '^%s' "${(U)letter}"
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
+}
+
+# Read keybinding from config.toml if available, otherwise use default.
+_command_rec_load_keybinding() {
+    local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
+    local kb="ctrl-g"
+    if [[ -f "$config_file" ]]; then
+        local parsed
+        parsed="$(grep -E '^\s*keybinding\s*=' "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*"//;s/".*//')"
+        [[ -n "$parsed" ]] && kb="$parsed"
+    fi
+    printf '%s' "$kb"
+}
+
+# Bind the overlay widget to the configured keybinding.
+_command_rec_bind_overlay() {
+    local _crec_kb
+    _crec_kb="$(_command_rec_load_keybinding)"
+    local _crec_zsh_key
+    _crec_zsh_key="$(_command_rec_parse_keybinding "$_crec_kb")"
+    bindkey "$_crec_zsh_key" _command_rec_overlay_widget
+}
+_command_rec_bind_overlay

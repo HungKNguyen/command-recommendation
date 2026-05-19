@@ -43,6 +43,12 @@ pub struct Recommendation {
     pub score: f64,
     /// Breakdown of how the score was computed.
     pub score_breakdown: HashMap<String, f64>,
+    /// The git repo where the command was last run (for display in overlay).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub repo: Option<String>,
+    /// The timestamp when the command was last run (RFC3339, for display in overlay).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub timestamp: Option<String>,
 }
 
 /// A search candidate with full command metadata and raw backend scores.

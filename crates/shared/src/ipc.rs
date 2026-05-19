@@ -135,6 +135,8 @@ mod tests {
                     ("fts5".to_string(), 0.8),
                     ("recency".to_string(), 0.15),
                 ]),
+                repo: None,
+                timestamp: None,
             }],
         });
         let json = serde_json::to_string(&resp).unwrap();
@@ -175,11 +177,15 @@ mod tests {
                     command: "git commit -m 'feat'".to_string(),
                     score: 0.85,
                     score_breakdown: HashMap::from([("markov".to_string(), 0.85)]),
+                    repo: None,
+                    timestamp: None,
                 },
                 Recommendation {
                     command: "git status".to_string(),
                     score: 0.45,
                     score_breakdown: HashMap::from([("markov".to_string(), 0.45)]),
+                    repo: None,
+                    timestamp: None,
                 },
             ],
         });

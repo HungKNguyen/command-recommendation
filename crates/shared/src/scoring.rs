@@ -161,6 +161,8 @@ fn score_single(
         command: candidate.command.command,
         score: total,
         score_breakdown: breakdown,
+        repo: candidate.command.repo,
+        timestamp: Some(candidate.command.timestamp.to_rfc3339()),
     }
 }
 

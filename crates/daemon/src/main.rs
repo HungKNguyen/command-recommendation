@@ -544,6 +544,8 @@ async fn handle_predict_next(
                             "markov".to_string(),
                             score,
                         )]),
+                        repo: None,
+                        timestamp: None,
                     }
                 })
                 .collect();
