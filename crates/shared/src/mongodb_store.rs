@@ -1,0 +1,342 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use mongodb::bson::{self, doc, Document};
+use mongodb::options::{ClientOptions, IndexOptions};
+use mongodb::{Client, Collection, IndexModel};
+use tracing::info;
+
+use crate::storage::{HistoryStore, StorageError, Transition};
+use crate::types::{Command, Recommendation, SearchQuery};
+
+/// MongoDB Atlas-backed implementation of the HistoryStore trait.
+pub struct MongoDbStore {
+    commands: Collection<Document>,
+    transitions: Collection<Document>,
+}
+
+fn map_db_err(e: impl std::fmt::Display) -> StorageError {
+    StorageError::Database(e.to_string())
+}
+
+impl MongoDbStore {
+    /// Connect to MongoDB Atlas and initialize the store.
+    pub async fn connect(connection_string: &str, database_name: &str) -> Result<Self, StorageError> {
+        let client_options = ClientOptions::parse(connection_string)
+            .await
+            .map_err(|e| StorageError::Connection(format!("failed to parse MongoDB connection string: {e}")))?;
+
+        let client = Client::with_options(client_options)
+            .map_err(|e| StorageError::Connection(format!("failed to create MongoDB client: {e}")))?;
+
+        let db = client.database(database_name);
+        let commands = db.collection::<Document>("commands");
+        let transitions = db.collection::<Document>("transitions");
+
+        let store = Self {
+            commands,
+            transitions,
+        };
+
+        store.ensure_indexes().await?;
+
+        info!("Connected to MongoDB Atlas database '{database_name}'");
+        Ok(store)
+    }
+
+    /// Create a store from existing collections (useful for testing).
+    #[cfg(test)]
+    pub fn from_collections(
+        commands: Collection<Document>,
+        transitions: Collection<Document>,
+    ) -> Self {
+        Self {
+            commands,
+            transitions,
+        }
+    }
+
+    async fn ensure_indexes(&self) -> Result<(), StorageError> {
+        // Commands indexes
+        let command_indexes = vec![
+            IndexModel::builder()
+                .keys(doc! { "repo": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "cwd": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "timestamp": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "session_id": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "command": "text" })
+                .build(),
+        ];
+
+        self.commands
+            .create_indexes(command_indexes)
+            .await
+            .map_err(map_db_err)?;
+
+        // Transitions indexes
+        let transition_indexes = vec![
+            IndexModel::builder()
+                .keys(doc! { "repo": 1, "from_command": 1, "to_command": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "repo": 1, "from_command": 1 })
+                .build(),
+        ];
+
+        self.transitions
+            .create_indexes(transition_indexes)
+            .await
+            .map_err(map_db_err)?;
+
+        Ok(())
+    }
+}
+
+fn command_to_doc(command: &Command) -> Document {
+    doc! {
+        "command": &command.command,
+        "cwd": &command.cwd,
+        "repo": command.repo.as_deref(),
+        "timestamp": bson::DateTime::from_millis(command.timestamp.timestamp_millis()),
+        "exit_code": command.exit_code,
+        "session_id": &command.session_id,
+    }
+}
+
+fn doc_to_command(doc: &Document) -> Result<Command, StorageError> {
+    let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+    let cwd = doc.get_str("cwd").map_err(map_db_err)?.to_string();
+    let repo = doc.get_str("repo").ok().map(|s| s.to_string());
+    let bson_ts = doc.get_datetime("timestamp").map_err(map_db_err)?;
+    let millis = bson_ts.timestamp_millis();
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(millis)
+        .ok_or_else(|| StorageError::Database(format!("invalid timestamp millis: {millis}")))?;
+    let exit_code = doc.get_i32("exit_code").map_err(map_db_err)?;
+    let session_id = doc.get_str("session_id").map_err(map_db_err)?.to_string();
+
+    Ok(Command {
+        command,
+        cwd,
+        repo,
+        timestamp,
+        exit_code,
+        session_id,
+    })
+}
+
+#[async_trait]
+impl HistoryStore for MongoDbStore {
+    async fn save_command(&self, command: &Command) -> Result<(), StorageError> {
+        let doc = command_to_doc(command);
+        self.commands.insert_one(doc).await.map_err(map_db_err)?;
+        Ok(())
+    }
+
+    async fn search_commands(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<Vec<Recommendation>, StorageError> {
+        use futures_util::StreamExt;
+
+        let mut filter = doc! {
+            "$text": { "$search": &query.query }
+        };
+
+        if let Some(ref repo) = query.repo_filter {
+            filter.insert("repo", repo);
+        }
+        if let Some(ref cwd) = query.cwd_filter {
+            filter.insert("cwd", cwd);
+        }
+
+        let pipeline = vec![
+            doc! { "$match": &filter },
+            doc! { "$addFields": { "text_score": { "$meta": "textScore" } } },
+            doc! { "$sort": { "text_score": { "$meta": "textScore" } } },
+            doc! { "$limit": query.limit as i64 },
+        ];
+
+        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let text_score = doc.get_f64("text_score").unwrap_or(0.0);
+
+            let mut score_breakdown = std::collections::HashMap::new();
+            score_breakdown.insert("text_score".to_string(), text_score);
+
+            results.push(Recommendation {
+                command,
+                score: text_score,
+                score_breakdown,
+            });
+        }
+
+        Ok(results)
+    }
+
+    async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
+        use futures_util::StreamExt;
+        use mongodb::options::FindOptions;
+
+        let filter = doc! { "session_id": session_id };
+        let options = FindOptions::builder()
+            .sort(doc! { "timestamp": 1 })
+            .build();
+
+        let mut cursor = self.commands.find(filter).with_options(options).await.map_err(map_db_err)?;
+
+        let mut commands = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            commands.push(doc_to_command(&doc)?);
+        }
+
+        Ok(commands)
+    }
+
+    async fn record_transition(
+        &self,
+        repo: &str,
+        from_command: &str,
+        to_command: &str,
+    ) -> Result<(), StorageError> {
+        let filter = doc! {
+            "repo": repo,
+            "from_command": from_command,
+            "to_command": to_command,
+        };
+        let update = doc! {
+            "$inc": { "count": 1_i64 },
+            "$setOnInsert": {
+                "repo": repo,
+                "from_command": from_command,
+                "to_command": to_command,
+            }
+        };
+        let options = mongodb::options::UpdateOptions::builder()
+            .upsert(true)
+            .build();
+
+        self.transitions
+            .update_one(filter, update)
+            .with_options(options)
+            .await
+            .map_err(map_db_err)?;
+
+        Ok(())
+    }
+
+    async fn get_transitions(
+        &self,
+        repo: &str,
+        from_command: &str,
+    ) -> Result<Vec<Transition>, StorageError> {
+        use futures_util::StreamExt;
+        use mongodb::options::FindOptions;
+
+        let filter = doc! {
+            "repo": repo,
+            "from_command": from_command,
+        };
+        let options = FindOptions::builder()
+            .sort(doc! { "count": -1 })
+            .build();
+
+        let mut cursor = self.transitions.find(filter).with_options(options).await.map_err(map_db_err)?;
+
+        let mut transitions = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            transitions.push(Transition {
+                from_command: doc.get_str("from_command").map_err(map_db_err)?.to_string(),
+                to_command: doc.get_str("to_command").map_err(map_db_err)?.to_string(),
+                count: doc.get_i64("count").map_err(map_db_err)? as u64,
+            });
+        }
+
+        Ok(transitions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn make_command(cmd: &str, cwd: &str, repo: Option<&str>, session: &str) -> Command {
+        Command {
+            command: cmd.to_string(),
+            cwd: cwd.to_string(),
+            repo: repo.map(|s| s.to_string()),
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: session.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_command_to_doc() {
+        let cmd = make_command("cargo build", "/project", Some("/project"), "s1");
+        let doc = command_to_doc(&cmd);
+
+        assert_eq!(doc.get_str("command").unwrap(), "cargo build");
+        assert_eq!(doc.get_str("cwd").unwrap(), "/project");
+        assert_eq!(doc.get_str("repo").unwrap(), "/project");
+        assert_eq!(doc.get_i32("exit_code").unwrap(), 0);
+        assert_eq!(doc.get_str("session_id").unwrap(), "s1");
+        assert!(doc.get_datetime("timestamp").is_ok());
+    }
+
+    #[test]
+    fn test_command_to_doc_no_repo() {
+        let cmd = make_command("ls", "/home", None, "s1");
+        let doc = command_to_doc(&cmd);
+
+        assert_eq!(doc.get_str("command").unwrap(), "ls");
+        assert!(doc.get_str("repo").is_err()); // null, not a string
+    }
+
+    #[test]
+    fn test_doc_to_command_roundtrip() {
+        let cmd = make_command("cargo test", "/project", Some("/project"), "s1");
+        let doc = command_to_doc(&cmd);
+        let restored = doc_to_command(&doc).unwrap();
+
+        assert_eq!(restored.command, cmd.command);
+        assert_eq!(restored.cwd, cmd.cwd);
+        assert_eq!(restored.repo, cmd.repo);
+        assert_eq!(restored.exit_code, cmd.exit_code);
+        assert_eq!(restored.session_id, cmd.session_id);
+        // Timestamps may lose sub-millisecond precision in BSON
+        let diff = (restored.timestamp - cmd.timestamp).num_milliseconds().abs();
+        assert!(diff <= 1, "Timestamp drift too large: {diff}ms");
+    }
+
+    #[test]
+    fn test_doc_to_command_no_repo_roundtrip() {
+        let cmd = make_command("pwd", "/home", None, "s2");
+        let doc = command_to_doc(&cmd);
+        let restored = doc_to_command(&doc).unwrap();
+
+        assert_eq!(restored.command, "pwd");
+        assert_eq!(restored.repo, None);
+    }
+
+    #[test]
+    fn test_doc_to_command_missing_field() {
+        let doc = doc! { "command": "ls" };
+        let result = doc_to_command(&doc);
+        assert!(result.is_err());
+    }
+}

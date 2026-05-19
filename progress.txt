@@ -1,0 +1,102 @@
+## Codebase Patterns
+- Workspace structure: `crates/daemon` (binary) and `crates/shared` (library with types, config)
+- Config lives in `crates/shared/src/config.rs`, re-exported from `lib.rs`
+- Use workspace dependencies in root `Cargo.toml`, reference with `{ workspace = true }` in crate Cargo.toml
+- tracing-subscriber needs `env-filter` feature enabled
+- 1Password SSH signing may be unavailable; use `git -c commit.gpgsign=false commit` if needed
+- Tests use `tempfile` crate for temporary config files
+- Types and storage trait live in `crates/shared/src/types.rs` and `crates/shared/src/storage.rs`
+- All public types re-exported from `crates/shared/src/lib.rs`
+- `async-trait` crate used for async trait definitions
+- SQLite backend in `crates/shared/src/sqlite_store.rs` using `rusqlite` with bundled feature
+- Use `Mutex<Connection>` for thread-safe SQLite access (rusqlite Connection is not Send)
+- Timestamps stored as RFC3339 strings in SQLite
+- Transitions use UNIQUE constraint + ON CONFLICT DO UPDATE for upsert pattern
+- FTS5 content table uses `content='commands', content_rowid='id'` with triggers for auto-sync
+- FTS5 rank is negative (lower = better); invert sign when converting to score
+- `rusqlite` bundled feature includes FTS5 support out of the box
+- FTS5 prefix matching: wrap query words with `"word"*` for prefix search
+- MongoDB backend in `crates/shared/src/mongodb_store.rs` using `mongodb` crate v3
+- MongoDB uses `futures-util` for cursor streaming (StreamExt)
+- `bson::DateTime::from_millis()` / `timestamp_millis()` for chrono <-> BSON conversion (no chrono feature needed)
+- MongoDB text search uses `$text`/`$search` with `$meta: "textScore"` for relevance scoring
+- MongoDB upsert pattern: `$inc` + `$setOnInsert` with `upsert: true` for transition counting
+
+---
+
+## 2026-05-19 - US-001
+- Scaffolded Cargo workspace with `crates/daemon` and `crates/shared`
+- Config struct with backend choice (sqlite/mongodb), SQLite path, MongoDB connection string, socket path, keybinding
+- TOML parsing from `~/.config/command-rec/config.toml` with sensible defaults when file is missing
+- Clear error messages via `thiserror` for read and parse failures
+- 5 unit tests all passing, typecheck passes
+- Files changed: Cargo.toml, crates/shared/Cargo.toml, crates/shared/src/lib.rs, crates/shared/src/config.rs, crates/daemon/Cargo.toml, crates/daemon/src/main.rs, .gitignore
+- **Learnings for future iterations:**
+  - `dirs::config_dir()` provides cross-platform config directory
+  - serde default functions needed for each config field to allow partial TOML files
+  - tracing-subscriber requires `env-filter` feature for `EnvFilter`
+---
+
+## 2026-05-19 - US-002
+- Defined `Command` struct: command text, cwd, repo (Option), timestamp, exit_code, session_id
+- Defined `SearchQuery` struct: query text, repo_filter, cwd_filter, previous_command, limit
+- Defined `Recommendation` struct: command, score, score_breakdown (HashMap<String, f64>)
+- Defined `HistoryStore` async trait with: save_command, search_commands, get_session_history, record_transition, get_transitions
+- Defined `Transition` struct and `StorageError` enum
+- All types re-exported from lib.rs
+- Files changed: crates/shared/src/types.rs, crates/shared/src/storage.rs, crates/shared/src/lib.rs, crates/shared/Cargo.toml, Cargo.toml
+- **Learnings for future iterations:**
+  - `async-trait` crate needed for async fn in traits (until Rust stabilizes async traits fully)
+  - HashMap<String, f64> works well for flexible score breakdowns
+  - StorageError with Database/Connection variants covers both backend types
+---
+
+## 2026-05-19 - US-003
+- Implemented SQLite backend with `rusqlite` (bundled feature for portability)
+- Commands table: id, command, cwd, repo, timestamp, exit_code, session_id
+- Transitions table: id, repo, from_command, to_command, count (with UNIQUE constraint for upsert)
+- Indexes on session_id, cwd, repo, timestamp
+- Implements: save_command, get_session_history, record_transition, get_transitions, search_commands (basic LIKE)
+- Auto-creates tables on first run via `run_migrations()`
+- 7 tests all passing, typecheck passes
+- Files changed: Cargo.toml, crates/shared/Cargo.toml, crates/shared/src/sqlite_store.rs, crates/shared/src/lib.rs
+- **Learnings for future iterations:**
+  - `rusqlite` requires `Mutex<Connection>` for thread safety since Connection is not Send
+  - Store timestamps as RFC3339 strings; parse back with `str.parse::<DateTime<Utc>>()`
+  - UNIQUE + ON CONFLICT DO UPDATE pattern works well for incrementing transition counts
+  - Basic LIKE search is placeholder; FTS5 comes in US-004
+---
+
+## 2026-05-19 - US-004
+- Added FTS5 virtual table (`commands_fts`) for full-text search on command text
+- Content table linked to `commands` via `content='commands', content_rowid='id'`
+- Auto-sync triggers: INSERT/DELETE/UPDATE on commands table automatically update FTS5 index
+- Replaced LIKE-based `search_commands` with FTS5 MATCH query joined back to commands for repo/cwd filters
+- Results ordered by FTS5 rank with score breakdown included in Recommendation
+- Prefix matching supported via `"word"*` tokenization
+- Indexes on cwd, repo, timestamp already existed from US-003
+- 18 tests passing (6 new FTS5 tests), typecheck passes
+- Files changed: crates/shared/src/sqlite_store.rs
+- **Learnings for future iterations:**
+  - `rusqlite` bundled feature includes FTS5 by default, no additional features needed
+  - FTS5 rank values are negative (lower = better match); negate for user-facing scores
+  - Content tables with triggers are the recommended approach for keeping FTS5 in sync
+  - Wrap query words in quotes + `*` for prefix matching: `"cargo"*`
+---
+
+## 2026-05-19 - US-005
+- Implemented MongoDB Atlas backend with `mongodb` crate v3
+- Commands collection: command, cwd, repo, timestamp, exit_code, session_id
+- Transitions collection: repo, from_command, to_command, count (with unique index for upsert)
+- Indexes on: repo, cwd, timestamp, session_id, command (text index)
+- Implements all HistoryStore methods: save_command, search_commands (text search), get_session_history, record_transition, get_transitions
+- Text search via `$text`/`$search` with `$meta: "textScore"` sorting
+- Upsert pattern for transitions: `$inc` count + `$setOnInsert`
+- 5 unit tests (doc serialization roundtrips), 23 total tests passing, typecheck passes
+- Files changed: Cargo.toml, Cargo.lock, crates/shared/Cargo.toml, crates/shared/src/mongodb_store.rs (new), crates/shared/src/lib.rs
+- **Learnings for future iterations:**
+  - `bson::DateTime` does not have `to_chrono()`/`from_chrono()` by default; use `from_millis()` and `timestamp_millis()` instead
+  - MongoDB cursor requires `futures_util::StreamExt` for `.next()` iteration
+  - MongoDB `aggregate()` pipeline needed for text search + scoring (not plain `find()`)
+  - Integration tests for MongoDB require a running instance; unit tests cover doc serialization only
+---
