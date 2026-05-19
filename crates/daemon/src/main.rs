@@ -4,7 +4,7 @@ use std::process;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, SearchQuery};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -392,17 +392,8 @@ async fn process_request(
         IpcRequest::CaptureCommand(capture) => {
             handle_capture_command(capture, store, session_tracker).await
         }
-        // Placeholder handlers - will be fully implemented in US-010
-        IpcRequest::SearchRequest(_) => {
-            IpcResponse::SearchResponse(command_rec_shared::SearchResponse {
-                recommendations: vec![],
-            })
-        }
-        IpcRequest::PredictNext(_) => {
-            IpcResponse::PredictNextResponse(command_rec_shared::PredictNextResponse {
-                recommendations: vec![],
-            })
-        }
+        IpcRequest::SearchRequest(req) => handle_search_request(req, store).await,
+        IpcRequest::PredictNext(req) => handle_predict_next(req, store).await,
     }
 }
 
@@ -449,6 +440,76 @@ async fn handle_capture_command(
     IpcResponse::Ack
 }
 
+async fn handle_search_request(
+    req: command_rec_shared::SearchRequest,
+    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+) -> IpcResponse {
+    let query = SearchQuery {
+        query: req.query,
+        repo_filter: req.repo,
+        cwd_filter: req.cwd,
+        previous_command: req.previous_command,
+        limit: req.limit,
+    };
+
+    match store.search_commands(&query).await {
+        Ok(recommendations) => {
+            IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
+        }
+        Err(e) => {
+            tracing::error!("Search failed: {e}");
+            IpcResponse::Error {
+                message: format!("search failed: {e}"),
+            }
+        }
+    }
+}
+
+async fn handle_predict_next(
+    req: command_rec_shared::PredictNext,
+    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+) -> IpcResponse {
+    let repo = req.repo.as_deref().unwrap_or("");
+
+    match store.get_transitions(repo, &req.previous_command).await {
+        Ok(transitions) => {
+            // Convert transitions to recommendations, scored by transition count
+            let total_count: u64 = transitions.iter().map(|t| t.count).sum();
+            let mut recommendations: Vec<Recommendation> = transitions
+                .into_iter()
+                .map(|t| {
+                    let score = if total_count > 0 {
+                        t.count as f64 / total_count as f64
+                    } else {
+                        0.0
+                    };
+                    Recommendation {
+                        command: t.to_command,
+                        score,
+                        score_breakdown: std::collections::HashMap::from([(
+                            "markov".to_string(),
+                            score,
+                        )]),
+                    }
+                })
+                .collect();
+
+            // Sort by score descending
+            recommendations.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+            IpcResponse::PredictNextResponse(command_rec_shared::PredictNextResponse {
+                recommendations,
+            })
+        }
+        Err(e) => {
+            tracing::error!("Predict next failed: {e}");
+            IpcResponse::Error {
+                message: format!("predict next failed: {e}"),
+            }
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -471,7 +532,7 @@ fn main() {
 mod tests {
     use super::*;
     use command_rec_shared::{
-        CaptureCommand, IpcRequest, IpcResponse, SearchRequest, Status,
+        CaptureCommand, IpcRequest, IpcResponse, PredictNext, SearchRequest, Status,
     };
     use chrono::Utc;
     use std::io::Write as _;
@@ -855,6 +916,187 @@ mod tests {
         let transitions = store.get_transitions("", "ls").await.unwrap();
         assert_eq!(transitions.len(), 1);
         assert_eq!(transitions[0].to_command, "pwd");
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_search_request_returns_results() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // First capture some commands
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-1", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo run", "sess-1", Some("/repo"))).await;
+
+        // Search for "cargo"
+        let req = IpcRequest::SearchRequest(SearchRequest {
+            query: "cargo".to_string(),
+            repo: None,
+            cwd: None,
+            previous_command: None,
+            limit: 10,
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::SearchResponse(sr) => {
+                assert!(!sr.recommendations.is_empty(), "should return search results");
+                // All results should contain "cargo"
+                for rec in &sr.recommendations {
+                    assert!(rec.command.contains("cargo"), "result should contain 'cargo': {}", rec.command);
+                }
+            }
+            other => panic!("expected SearchResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_search_request_with_repo_filter() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Capture commands in different repos
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-1", Some("/repo-a"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo-b"))).await;
+
+        // Search with repo filter
+        let req = IpcRequest::SearchRequest(SearchRequest {
+            query: "cargo".to_string(),
+            repo: Some("/repo-a".to_string()),
+            cwd: None,
+            previous_command: None,
+            limit: 10,
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::SearchResponse(sr) => {
+                // Should only find commands from repo-a
+                for rec in &sr.recommendations {
+                    assert_eq!(rec.command, "cargo build", "should only return repo-a commands");
+                }
+            }
+            other => panic!("expected SearchResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_search_request_empty_results() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Search with no commands stored
+        let req = IpcRequest::SearchRequest(SearchRequest {
+            query: "nonexistent".to_string(),
+            repo: None,
+            cwd: None,
+            previous_command: None,
+            limit: 10,
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::SearchResponse(sr) => {
+                assert!(sr.recommendations.is_empty(), "should return empty results");
+            }
+            other => panic!("expected SearchResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_predict_next_returns_markov_results() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Build up transition data: git status -> git add (3x), git status -> git diff (1x)
+        for _ in 0..3 {
+            send_and_recv(&mut writer, &mut buf_reader, &make_capture("git status", "sess-1", Some("/repo"))).await;
+            send_and_recv(&mut writer, &mut buf_reader, &make_capture("git add .", "sess-1", Some("/repo"))).await;
+        }
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git status", "sess-1", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git diff", "sess-1", Some("/repo"))).await;
+
+        // Predict next after "git status"
+        let req = IpcRequest::PredictNext(PredictNext {
+            previous_command: "git status".to_string(),
+            repo: Some("/repo".to_string()),
+            cwd: None,
+            session_id: "sess-1".to_string(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::PredictNextResponse(pnr) => {
+                assert_eq!(pnr.recommendations.len(), 2);
+                // "git add ." should be ranked first (3 transitions vs 1)
+                assert_eq!(pnr.recommendations[0].command, "git add .");
+                assert!(pnr.recommendations[0].score > pnr.recommendations[1].score);
+                // Verify score breakdown has markov key
+                assert!(pnr.recommendations[0].score_breakdown.contains_key("markov"));
+            }
+            other => panic!("expected PredictNextResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_predict_next_no_transitions() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Predict next for a command with no transition data
+        let req = IpcRequest::PredictNext(PredictNext {
+            previous_command: "unknown-command".to_string(),
+            repo: Some("/repo".to_string()),
+            cwd: None,
+            session_id: "sess-1".to_string(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::PredictNextResponse(pnr) => {
+                assert!(pnr.recommendations.is_empty(), "should return empty predictions");
+            }
+            other => panic!("expected PredictNextResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_predict_next_without_repo() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Build transitions without a repo
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("ls", "sess-1", None)).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cd src", "sess-1", None)).await;
+
+        // Predict with no repo
+        let req = IpcRequest::PredictNext(PredictNext {
+            previous_command: "ls".to_string(),
+            repo: None,
+            cwd: None,
+            session_id: "sess-1".to_string(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::PredictNextResponse(pnr) => {
+                assert_eq!(pnr.recommendations.len(), 1);
+                assert_eq!(pnr.recommendations[0].command, "cd src");
+            }
+            other => panic!("expected PredictNextResponse, got {:?}", other),
+        }
 
         writer.shutdown().await.unwrap();
         handle.await.unwrap();

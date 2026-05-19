@@ -167,7 +167,7 @@
         "Typecheck passes"
       ],
       "priority": 10,
-      "passes": false,
+      "passes": true,
       "notes": "Heuristic scoring is added in the next story - this wires up the endpoint with raw backend results"
     },
     {

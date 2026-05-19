@@ -186,3 +186,16 @@
   - Transition recording failure is non-fatal; log warning but still ack the capture
   - Test helper pattern: setup function returning (writer, buf_reader, handle, store, tracker) reduces test boilerplate
 ---
+
+## 2026-05-19 - US-010
+- Implemented SearchRequest handler: converts IPC SearchRequest to SearchQuery, calls search_commands on backend, returns SearchResponse
+- Implemented PredictNext handler: calls get_transitions for repo+previous_command, converts to Recommendations scored by transition probability (count/total)
+- PredictNext scores transitions as proportions (count/total_count), sorted descending
+- PredictNext without repo uses empty string for transition lookup (matches capture behavior)
+- 6 new tests (62 total), all passing, typecheck passes
+- Files changed: crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - Converting IPC types to storage types is straightforward field mapping (SearchRequest -> SearchQuery)
+  - Markov prediction scoring as count/total gives probability-based ranking
+  - Sorting by f64 score needs `partial_cmp` with `unwrap_or(Ordering::Equal)` for NaN safety
+---
