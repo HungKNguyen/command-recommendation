@@ -34,6 +34,8 @@
 - `tokio::io::split` writer needs explicit `shutdown().await` to signal EOF (drop alone is not enough)
 - PID file stored next to socket file (e.g., `daemon.pid` alongside `daemon.sock`)
 - `Arc<Box<dyn HistoryStore>>` for sharing store across tokio tasks
+- `SessionTracker` = `Arc<tokio::sync::Mutex<HashMap<String, String>>>` for per-session previous command tracking
+- Test helper pattern in daemon: `setup_capture_test()` + `send_and_recv()` + `make_capture()` for IPC endpoint tests
 
 ---
 
@@ -167,4 +169,20 @@
   - `unsafe { nix::unistd::fork() }` + `setsid()` is the standard daemonization pattern on Unix
   - `signal::unix::signal(SignalKind::terminate())` for SIGTERM handler in tokio
   - PID file should be cleaned up in both graceful shutdown path and stale-detection path
+---
+
+## 2026-05-19 - US-009
+- Implemented CaptureCommand handler that persists commands via `save_command` on the HistoryStore
+- Added `SessionTracker` (Arc<Mutex<HashMap<String, String>>>) to track previous command per session_id
+- Records command transitions via `record_transition` when a previous command exists in the same session
+- Transitions use repo field (or empty string if no repo) for Markov chain scoping
+- Returns Ack on success, Error response if save_command fails
+- Malformed messages already handled gracefully from US-008
+- 5 new tests (56 total), all passing, typecheck passes
+- Files changed: crates/daemon/src/main.rs, crates/daemon/Cargo.toml, prd.json
+- **Learnings for future iterations:**
+  - `tokio::sync::Mutex` is better than `std::sync::Mutex` for async contexts (no blocking across await points)
+  - Session tracker shared across all connections via Arc allows cross-connection session continuity
+  - Transition recording failure is non-fatal; log warning but still ack the capture
+  - Test helper pattern: setup function returning (writer, buf_reader, handle, store, tracker) reduces test boilerplate
 ---

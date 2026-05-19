@@ -1,12 +1,18 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Config, IpcRequest, IpcResponse};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
+use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
+
+/// Tracks the previous command per session for Markov transition recording.
+type SessionTracker = Arc<Mutex<HashMap<String, String>>>;
 
 #[derive(Parser)]
 #[command(name = "command-rec", about = "Terminal workflow recommendation engine")]
@@ -268,11 +274,12 @@ async fn async_daemon(config: Config) {
         }
     };
 
-    let store = std::sync::Arc::new(store);
+    let store = Arc::new(store);
     let backend_name = match config.backend {
         BackendChoice::Sqlite => "sqlite".to_string(),
         BackendChoice::Mongodb => "mongodb".to_string(),
     };
+    let session_tracker: SessionTracker = Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         tokio::select! {
@@ -281,8 +288,9 @@ async fn async_daemon(config: Config) {
                     Ok((stream, _addr)) => {
                         let store = store.clone();
                         let backend_name = backend_name.clone();
+                        let session_tracker = session_tracker.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, store, &backend_name).await;
+                            handle_connection(stream, store, &backend_name, session_tracker).await;
                         });
                     }
                     Err(e) => {
@@ -318,8 +326,9 @@ async fn shutdown_signal() {
 
 async fn handle_connection(
     stream: tokio::net::UnixStream,
-    store: std::sync::Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: Arc<Box<dyn command_rec_shared::HistoryStore>>,
     backend_name: &str,
+    session_tracker: SessionTracker,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
@@ -336,7 +345,9 @@ async fn handle_connection(
                 }
 
                 let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-                    Ok(request) => process_request(request, &store, backend_name).await,
+                    Ok(request) => {
+                        process_request(request, &store, backend_name, &session_tracker).await
+                    }
                     Err(e) => IpcResponse::Error {
                         message: format!("malformed request: {e}"),
                     },
@@ -365,8 +376,9 @@ async fn handle_connection(
 
 async fn process_request(
     request: IpcRequest,
-    _store: &std::sync::Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
     backend_name: &str,
+    session_tracker: &SessionTracker,
 ) -> IpcResponse {
     match request {
         IpcRequest::Status(_) => {
@@ -377,8 +389,10 @@ async fn process_request(
                 command_count: 0,
             })
         }
-        // Placeholder handlers - will be fully implemented in US-009 and US-010
-        IpcRequest::CaptureCommand(_) => IpcResponse::Ack,
+        IpcRequest::CaptureCommand(capture) => {
+            handle_capture_command(capture, store, session_tracker).await
+        }
+        // Placeholder handlers - will be fully implemented in US-010
         IpcRequest::SearchRequest(_) => {
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse {
                 recommendations: vec![],
@@ -390,6 +404,49 @@ async fn process_request(
             })
         }
     }
+}
+
+async fn handle_capture_command(
+    capture: command_rec_shared::CaptureCommand,
+    store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
+    session_tracker: &SessionTracker,
+) -> IpcResponse {
+    // Convert IPC CaptureCommand to storage Command
+    let command = Command {
+        command: capture.command.clone(),
+        cwd: capture.cwd.clone(),
+        repo: capture.repo.clone(),
+        timestamp: capture.timestamp,
+        exit_code: capture.exit_code,
+        session_id: capture.session_id.clone(),
+    };
+
+    // Save the command to the store
+    if let Err(e) = store.save_command(&command).await {
+        tracing::error!("Failed to save command: {e}");
+        return IpcResponse::Error {
+            message: format!("failed to save command: {e}"),
+        };
+    }
+
+    // Record transition from previous command in this session
+    let mut tracker = session_tracker.lock().await;
+    if let Some(prev_command) = tracker.get(&capture.session_id) {
+        // Use repo or empty string for transition tracking
+        let repo = capture.repo.as_deref().unwrap_or("");
+        if let Err(e) = store
+            .record_transition(repo, prev_command, &capture.command)
+            .await
+        {
+            tracing::warn!("Failed to record transition: {e}");
+            // Non-fatal: still ack the command capture
+        }
+    }
+
+    // Update the tracker with the current command
+    tracker.insert(capture.session_id.clone(), capture.command.clone());
+
+    IpcResponse::Ack
 }
 
 fn main() {
@@ -414,10 +471,15 @@ fn main() {
 mod tests {
     use super::*;
     use command_rec_shared::{
-        IpcRequest, IpcResponse, SearchRequest, Status,
+        CaptureCommand, IpcRequest, IpcResponse, SearchRequest, Status,
     };
+    use chrono::Utc;
     use std::io::Write as _;
     use tempfile::NamedTempFile;
+
+    fn new_session_tracker() -> SessionTracker {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
 
     fn test_config(socket_path: PathBuf) -> Config {
         Config {
@@ -494,7 +556,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite").await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -539,7 +601,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite").await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -579,7 +641,7 @@ mod tests {
         let store_clone = store.clone();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, store_clone, "sqlite").await;
+            handle_connection(stream, store_clone, "sqlite", new_session_tracker()).await;
         });
 
         let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
@@ -630,5 +692,171 @@ mod tests {
         // Verify removal works
         let _ = std::fs::remove_file(&socket_path);
         assert!(!socket_path.exists());
+    }
+
+    /// Helper: set up a daemon connection with store and session tracker, returns (writer, buf_reader, handle, store, tracker)
+    async fn setup_capture_test() -> (
+        tokio::io::WriteHalf<tokio::net::UnixStream>,
+        BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
+        tokio::task::JoinHandle<()>,
+        Arc<Box<dyn command_rec_shared::HistoryStore>>,
+        SessionTracker,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("test.sock");
+        let db_path = dir.path().join("test.db");
+
+        let store = command_rec_shared::SqliteStore::open(&db_path).unwrap();
+        let store: Arc<Box<dyn command_rec_shared::HistoryStore>> =
+            Arc::new(Box::new(store));
+        let session_tracker = new_session_tracker();
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let store_clone = store.clone();
+        let tracker_clone = session_tracker.clone();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, store_clone, "sqlite", tracker_clone).await;
+            // Keep dir alive until connection handler finishes
+            drop(dir);
+        });
+
+        let client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let (reader, writer) = tokio::io::split(client);
+        let buf_reader = BufReader::new(reader);
+
+        (writer, buf_reader, handle, store, session_tracker)
+    }
+
+    async fn send_and_recv(
+        writer: &mut tokio::io::WriteHalf<tokio::net::UnixStream>,
+        buf_reader: &mut BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
+        req: &IpcRequest,
+    ) -> IpcResponse {
+        let mut msg = serde_json::to_string(req).unwrap();
+        msg.push('\n');
+        writer.write_all(msg.as_bytes()).await.unwrap();
+
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    fn make_capture(command: &str, session_id: &str, repo: Option<&str>) -> IpcRequest {
+        IpcRequest::CaptureCommand(CaptureCommand {
+            command: command.to_string(),
+            cwd: "/home/user/project".to_string(),
+            repo: repo.map(|s| s.to_string()),
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_capture_command_saves_to_store() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        let req = make_capture("cargo build", "sess-1", Some("/repo"));
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+        assert!(matches!(resp, IpcResponse::Ack));
+
+        // Verify the command was saved
+        let history = store.get_session_history("sess-1").await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].command, "cargo build");
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_command_records_transition() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Send two commands in same session
+        let req1 = make_capture("git status", "sess-1", Some("/repo"));
+        let resp1 = send_and_recv(&mut writer, &mut buf_reader, &req1).await;
+        assert!(matches!(resp1, IpcResponse::Ack));
+
+        let req2 = make_capture("git add .", "sess-1", Some("/repo"));
+        let resp2 = send_and_recv(&mut writer, &mut buf_reader, &req2).await;
+        assert!(matches!(resp2, IpcResponse::Ack));
+
+        // Verify transition was recorded
+        let transitions = store.get_transitions("/repo", "git status").await.unwrap();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].to_command, "git add .");
+        assert_eq!(transitions[0].count, 1);
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_no_transition_for_first_command() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Send a single command - no transition should be recorded
+        let req = make_capture("ls", "sess-1", Some("/repo"));
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+        assert!(matches!(resp, IpcResponse::Ack));
+
+        let transitions = store.get_transitions("/repo", "ls").await.unwrap();
+        assert!(transitions.is_empty());
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_tracks_sessions_independently() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Session A: git status -> git add
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git status", "sess-a", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git add .", "sess-a", Some("/repo"))).await;
+
+        // Session B: cargo build -> cargo test (different session, no cross-session transition)
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-b", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-b", Some("/repo"))).await;
+
+        // Verify transitions are correct per session
+        let t1 = store.get_transitions("/repo", "git status").await.unwrap();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].to_command, "git add .");
+
+        let t2 = store.get_transitions("/repo", "cargo build").await.unwrap();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].to_command, "cargo test");
+
+        // No cross-session transition from git add -> cargo build
+        let t3 = store.get_transitions("/repo", "git add .").await.unwrap();
+        assert!(t3.is_empty());
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_without_repo() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Send commands without a repo
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("ls", "sess-1", None)).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("pwd", "sess-1", None)).await;
+
+        // Verify commands saved
+        let history = store.get_session_history("sess-1").await.unwrap();
+        assert_eq!(history.len(), 2);
+
+        // Transition recorded with empty repo string
+        let transitions = store.get_transitions("", "ls").await.unwrap();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].to_command, "pwd");
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
     }
 }
