@@ -28,6 +28,12 @@
 - Embedding vectors are L2-normalized (unit vectors) for cosine similarity via dot product
 - IPC protocol in `crates/shared/src/ipc.rs`: uses `#[serde(tag = "type")]` for tagged JSON enums
 - IPC messages use newline-delimited JSON (one JSON object per line)
+- Daemon CLI uses `clap` with derive macros for subcommand parsing
+- Daemonization via `nix::unistd::fork()` + `setsid()` + redirect stdio to /dev/null
+- `nix` crate needs features: `signal`, `process`, `fs` (for `dup2`)
+- `tokio::io::split` writer needs explicit `shutdown().await` to signal EOF (drop alone is not enough)
+- PID file stored next to socket file (e.g., `daemon.pid` alongside `daemon.sock`)
+- `Arc<Box<dyn HistoryStore>>` for sharing store across tokio tasks
 
 ---
 
@@ -141,4 +147,24 @@
   - `#[serde(tag = "type")]` produces clean tagged JSON: `{"type":"CaptureCommand","command":"..."}`
   - Newline-delimited JSON is simple and effective for streaming IPC over sockets
   - IpcRequest/IpcResponse enums make message dispatch straightforward with match
+---
+
+## 2026-05-19 - US-008
+- Implemented daemon with UNIX socket listener and full lifecycle management
+- CLI with `clap` derive: `command-rec start`, `command-rec stop`, `command-rec status` subcommands
+- `start`: forks to daemonize, writes PID file, child runs tokio async runtime with UNIX socket listener
+- `stop`: reads PID file, sends SIGTERM, waits up to 5s for process exit, cleans up PID file
+- `status`: checks PID file + process liveness, queries daemon via IPC Status message for live info
+- Daemon accepts concurrent connections via `tokio::spawn`, handles newline-delimited JSON IPC protocol
+- Graceful shutdown on SIGTERM/SIGINT: `tokio::select!` with `shutdown_signal()`, removes socket + PID file
+- Backend store initialized based on config (SQLite or MongoDB), wrapped in `Arc<Box<dyn HistoryStore>>`
+- Placeholder message handlers for CaptureCommand, SearchRequest, PredictNext (to be wired in US-009/US-010)
+- 10 new tests (51 total), all passing, typecheck passes
+- Files changed: Cargo.toml, crates/daemon/Cargo.toml, crates/daemon/src/main.rs, prd.json
+- **Learnings for future iterations:**
+  - `nix` crate requires `fs` feature for `dup2` (not just `signal` + `process`)
+  - `tokio::io::split` produces `WriteHalf` where `drop()` does NOT send EOF; must call `shutdown().await`
+  - `unsafe { nix::unistd::fork() }` + `setsid()` is the standard daemonization pattern on Unix
+  - `signal::unix::signal(SignalKind::terminate())` for SIGTERM handler in tokio
+  - PID file should be cleaned up in both graceful shutdown path and stale-detection path
 ---
