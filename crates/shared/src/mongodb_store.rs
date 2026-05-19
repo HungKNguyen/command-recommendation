@@ -228,6 +228,52 @@ impl MongoDbStore {
         Ok(results)
     }
 
+    /// Return recent unique commands when no search query is provided.
+    /// Groups by command text, returns the most recent occurrence of each,
+    /// ordered by most-recently-used first.
+    async fn recent_commands(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        use futures_util::StreamExt;
+
+        let pipeline = vec![
+            // Sort by timestamp DESC so $first picks the most recent doc per command
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$sum": 1_i64 },
+            }},
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$limit": limit as i64 },
+        ];
+
+        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc_to_command(&doc)?;
+            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
+
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("frequency".to_string(), frequency);
+
+            results.push(CommandCandidate {
+                command,
+                raw_scores,
+            });
+        }
+
+        Ok(results)
+    }
+
     /// Fallback text search using MongoDB $text index.
     async fn text_search(
         &self,
@@ -305,6 +351,11 @@ impl HistoryStore for MongoDbStore {
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         // Over-fetch from each source for better candidate pool after merging
         let search_limit = query.limit * 2;
+
+        // Empty query: return recent commands (no text search needed)
+        if query.query.trim().is_empty() {
+            return self.recent_commands(search_limit).await;
+        }
 
         let text_results = match self.text_search(query, search_limit).await {
             Ok(r) => r,

@@ -64,7 +64,7 @@ The daemon starts in the background. The shell plugin will also auto-start it if
 
 ### 4. Use it
 
-- **Ctrl-G** — opens the search overlay. Type to filter, arrow keys to navigate, Enter to select, Escape to cancel.
+- **Ctrl-G** — opens the search overlay with your most recent commands, ranked by context. Type to filter, arrow keys to navigate, Enter to select, Escape to cancel.
 - **Tab** — accepts a post-command prediction (shown after each command you run) or a prefix suggestion.
 - **Right arrow** — accepts inline ghost-text suggestion while typing.
 - Just use your terminal normally — commands are captured automatically.
@@ -224,7 +224,7 @@ Each mode can be independently enabled/disabled in the `[features]` config secti
 
 ### Ctrl-G Search (`enable_overlay`)
 
-Press Ctrl-G (or your configured keybinding) to open a full-screen overlay showing ranked recommendations for your current context. Type to filter with fuzzy matching.
+Press Ctrl-G (or your configured keybinding) to open a full-screen overlay. It immediately shows your most recent commands, re-ranked by the scoring engine for your current context (repo, directory, Markov chain). Type to filter with fuzzy matching.
 
 Each result shows:
 - Command text

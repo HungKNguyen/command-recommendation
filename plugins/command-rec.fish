@@ -441,7 +441,7 @@ function _command_rec_overlay
     # Switch to alternate screen, hide cursor
     printf '\e[?1049h\e[?25l' >/dev/tty
 
-    # Initial search (empty query returns recent/frequent commands)
+    # Initial fetch: empty query returns recent commands, ranked by scoring engine
     _command_rec_overlay_fetch ""
     _command_rec_overlay_render "$query" "$selected"
 

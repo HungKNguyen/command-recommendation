@@ -217,6 +217,62 @@ impl SqliteStore {
 }
 
 impl SqliteStore {
+    /// Return recent unique commands when no search query is provided.
+    /// Groups by command text, returns the most recent occurrence of each,
+    /// ordered by most-recently-used first. Provides frequency in raw_scores
+    /// so the scoring engine can still re-rank by repo/cwd/recency/frequency.
+    fn recent_commands(conn: &Connection, limit: usize) -> Result<Vec<CommandCandidate>, StorageError> {
+        let sql = "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
+                          latest.exit_code, latest.session_id, sub.freq
+                   FROM (
+                       SELECT command, COUNT(*) as freq, MAX(id) as latest_id
+                       FROM commands
+                       GROUP BY command
+                       ORDER BY MAX(id) DESC
+                       LIMIT ?1
+                   ) sub
+                   JOIN commands latest ON latest.id = sub.latest_id
+                   ORDER BY sub.latest_id DESC";
+
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let cmd: String = row.get(0)?;
+                let cwd: String = row.get(1)?;
+                let repo: Option<String> = row.get(2)?;
+                let ts_str: String = row.get(3)?;
+                let exit_code: i32 = row.get(4)?;
+                let session_id: String = row.get(5)?;
+                let freq: i64 = row.get(6)?;
+                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, freq))
+            })
+            .map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, freq) =
+                row.map_err(map_db_err)?;
+            let timestamp: DateTime<Utc> = ts_str
+                .parse()
+                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+            let mut raw_scores = HashMap::new();
+            raw_scores.insert("frequency".to_string(), freq as f64);
+            results.push(CommandCandidate {
+                command: Command {
+                    command: cmd,
+                    cwd,
+                    repo,
+                    timestamp,
+                    exit_code,
+                    session_id,
+                },
+                raw_scores,
+            });
+        }
+
+        Ok(results)
+    }
+
     fn fts5_search(conn: &Connection, query: &SearchQuery, limit: usize) -> Result<Vec<CommandCandidate>, StorageError> {
         let fts_query = query
             .query
@@ -493,6 +549,11 @@ impl HistoryStore for SqliteStore {
 
             // Over-fetch from each source for better candidate pool after merging
             let search_limit = query.limit * 2;
+
+            // Empty query: return recent commands (no text search needed)
+            if query.query.trim().is_empty() {
+                return SqliteStore::recent_commands(&conn, search_limit);
+            }
 
             let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
                 Ok(r) => r,
@@ -1293,5 +1354,112 @@ mod tests {
         assert_eq!(results[0].command.cwd, "/new-project");
         assert_eq!(results[0].command.repo.as_deref(), Some("/new-project"));
         assert_eq!(results[0].raw_scores["frequency"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn test_empty_query_returns_recent_commands() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .save_command(&make_command("git status", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("cargo build", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+        store
+            .save_command(&make_command("cargo test", "/project", Some("/project"), "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        // Should return all 3 unique commands (over-fetched: limit * 2 = 20)
+        assert_eq!(results.len(), 3);
+        // Most recent command first
+        assert_eq!(results[0].command.command, "cargo test");
+        // All should have frequency in raw_scores
+        assert!(results.iter().all(|r| r.raw_scores.contains_key("frequency")));
+    }
+
+    #[tokio::test]
+    async fn test_empty_query_deduplicates_by_command() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Insert "cargo build" 3 times
+        for _ in 0..3 {
+            store
+                .save_command(&make_command("cargo build", "/project", None, "s1"))
+                .await
+                .unwrap();
+        }
+        store
+            .save_command(&make_command("cargo test", "/project", None, "s1"))
+            .await
+            .unwrap();
+
+        let query = SearchQuery {
+            query: "".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 2); // grouped by command text
+        // cargo test is most recent (inserted last)
+        assert_eq!(results[0].command.command, "cargo test");
+        // cargo build has frequency 3
+        let build = results.iter().find(|r| r.command.command == "cargo build").unwrap();
+        assert_eq!(build.raw_scores["frequency"], 3.0);
+    }
+
+    #[tokio::test]
+    async fn test_empty_query_returns_most_recent_metadata() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // "cargo build" first in /old, then in /new
+        let old = Command {
+            command: "cargo build".to_string(),
+            cwd: "/old".to_string(),
+            repo: Some("/old".to_string()),
+            timestamp: Utc::now() - chrono::Duration::hours(10),
+            exit_code: 0,
+            session_id: "s1".to_string(),
+        };
+        store.save_command(&old).await.unwrap();
+
+        let new = Command {
+            command: "cargo build".to_string(),
+            cwd: "/new".to_string(),
+            repo: Some("/new".to_string()),
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: "s1".to_string(),
+        };
+        store.save_command(&new).await.unwrap();
+
+        let query = SearchQuery {
+            query: "".to_string(),
+            repo_filter: None,
+            cwd_filter: None,
+            previous_command: None,
+            limit: 10,
+        };
+
+        let results = store.search_commands(&query).await.unwrap();
+        assert_eq!(results.len(), 1);
+        // Should return metadata from the most recent occurrence
+        assert_eq!(results[0].command.cwd, "/new");
+        assert_eq!(results[0].command.repo.as_deref(), Some("/new"));
     }
 }

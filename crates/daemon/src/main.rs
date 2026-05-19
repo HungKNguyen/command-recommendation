@@ -1501,4 +1501,34 @@ mod tests {
         writer.shutdown().await.unwrap();
         handle.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn test_empty_query_returns_recent_commands() {
+        let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
+
+        // Capture some commands
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git status", "sess-1", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo build", "sess-1", Some("/repo"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo"))).await;
+
+        // Search with empty query
+        let req = IpcRequest::SearchRequest(SearchRequest {
+            query: "".to_string(),
+            repo: None,
+            cwd: None,
+            previous_command: None,
+            limit: 10,
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+
+        match resp {
+            IpcResponse::SearchResponse(sr) => {
+                assert_eq!(sr.recommendations.len(), 3, "empty query should return recent commands");
+            }
+            other => panic!("expected SearchResponse, got {:?}", other),
+        }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
 }
