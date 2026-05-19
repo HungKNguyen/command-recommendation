@@ -600,8 +600,160 @@ fi
 zle -N zle-line-init _command_rec_zle_line_init
 
 # Tab widget: accept first prediction if buffer is empty, else default completion.
+# shellcheck disable=SC2329
 _command_rec_accept_prediction() {
     if [[ -z "$BUFFER" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
+        # shellcheck disable=SC2034
+        LBUFFER="${_command_rec_predictions[1]}"
+        # shellcheck disable=SC2034
+        RBUFFER=""
+        _command_rec_predictions=()
+        zle reset-prompt
+    else
+        zle expand-or-complete
+    fi
+}
+zle -N _command_rec_accept_prediction
+
+# ---------------------------------------------------------------------------
+# Prefix predictions: suggest commands as the user types (ghost text)
+# ---------------------------------------------------------------------------
+
+typeset -g _command_rec_prefix_suggestion=""
+typeset -g _command_rec_prefix_last_time=0
+
+# Read debounce interval from config.toml (default 100ms).
+_command_rec_load_debounce_ms() {
+    local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
+    local ms=100
+    if [[ -f "$config_file" ]]; then
+        local parsed
+        parsed="$(grep -E '^\s*debounce_ms\s*=' "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')"
+        [[ -n "$parsed" ]] && ms="$parsed"
+    fi
+    printf '%s' "$ms"
+}
+typeset -g COMMAND_REC_DEBOUNCE_MS
+COMMAND_REC_DEBOUNCE_MS="$(_command_rec_load_debounce_ms)"
+
+# Parse the first command from a SearchResponse (fast, shell-native).
+_command_rec_parse_first_suggestion() {
+    local response="$1"
+    [[ "$response" == *'"SearchResponse"'* ]] || return
+    if [[ "$response" == *'"command":"'* ]]; then
+        local work="${response#*\"command\":\"}"
+        local cmd="${work%%\"*}"
+        [[ -n "$cmd" ]] && printf '%s' "$cmd"
+    fi
+}
+
+# Query daemon for prefix match and set _command_rec_prefix_suggestion.
+_command_rec_prefix_search() {
+    local prefix="$1"
+    _command_rec_prefix_suggestion=""
+
+    [[ -z "$prefix" ]] && return
+    [[ ! -S "$COMMAND_REC_SOCKET" ]] && return
+
+    local escaped_prefix
+    escaped_prefix="$(_command_rec_json_escape "$prefix")"
+    local cwd="$PWD"
+    local escaped_cwd
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
+    local repo
+    repo="$(_command_rec_git_repo)"
+    local repo_json="null"
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    fi
+
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1}"
+
+    local response
+    response="$(_command_rec_query "$request")"
+    [[ -z "$response" ]] && return
+
+    local cmd
+    cmd="$(_command_rec_parse_first_suggestion "$response")"
+
+    # Only suggest if the command starts with the typed prefix and is longer
+    if [[ -n "$cmd" && "$cmd" == "$prefix"* && "$cmd" != "$prefix" ]]; then
+        _command_rec_prefix_suggestion="$cmd"
+    fi
+}
+
+# Update POSTDISPLAY with ghost text suffix.
+_command_rec_update_postdisplay() {
+    if [[ -n "$_command_rec_prefix_suggestion" && -n "$BUFFER" && "$_command_rec_prefix_suggestion" == "$BUFFER"* ]]; then
+        local suffix="${_command_rec_prefix_suggestion#"$BUFFER"}"
+        # shellcheck disable=SC2034
+        POSTDISPLAY=$'\e[2m'"$suffix"$'\e[0m'
+    else
+        # shellcheck disable=SC2034
+        POSTDISPLAY=""
+    fi
+}
+
+# self-insert wrapper: insert character, debounce, search, show ghost text.
+_command_rec_self_insert_widget() {
+    zle .self-insert
+
+    # Debounce check (EPOCHREALTIME is in seconds as float)
+    local now="$EPOCHREALTIME"
+    local elapsed_ms=$(( (now - _command_rec_prefix_last_time) * 1000 ))
+    if (( elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
+        _command_rec_prefix_last_time="$now"
+        _command_rec_prefix_search "$BUFFER"
+    fi
+
+    _command_rec_update_postdisplay
+}
+zle -N self-insert _command_rec_self_insert_widget
+
+# backward-delete-char wrapper: delete, search, show ghost text.
+_command_rec_backward_delete_widget() {
+    zle .backward-delete-char
+    _command_rec_prefix_suggestion=""
+
+    if [[ -n "$BUFFER" ]]; then
+        _command_rec_prefix_search "$BUFFER"
+    fi
+
+    _command_rec_update_postdisplay
+}
+zle -N backward-delete-char _command_rec_backward_delete_widget
+
+# forward-char wrapper: accept suggestion at end-of-line, else move forward.
+_command_rec_forward_char_widget() {
+    if [[ -n "$_command_rec_prefix_suggestion" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        # shellcheck disable=SC2034
+        BUFFER="$_command_rec_prefix_suggestion"
+        # shellcheck disable=SC2034
+        CURSOR=${#BUFFER}
+        _command_rec_prefix_suggestion=""
+        # shellcheck disable=SC2034
+        POSTDISPLAY=""
+    else
+        zle .forward-char
+    fi
+}
+zle -N forward-char _command_rec_forward_char_widget
+
+# Tab widget: prefix suggestion > post-command prediction > default completion.
+_command_rec_accept_prediction() {
+    if [[ -n "$_command_rec_prefix_suggestion" && -n "$BUFFER" ]]; then
+        # Accept prefix suggestion
+        # shellcheck disable=SC2034
+        BUFFER="$_command_rec_prefix_suggestion"
+        # shellcheck disable=SC2034
+        CURSOR=${#BUFFER}
+        _command_rec_prefix_suggestion=""
+        # shellcheck disable=SC2034
+        POSTDISPLAY=""
+    elif [[ -z "$BUFFER" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
+        # Accept post-command prediction
         # shellcheck disable=SC2034
         LBUFFER="${_command_rec_predictions[1]}"
         # shellcheck disable=SC2034

@@ -48,6 +48,9 @@ pub struct Config {
 
     #[serde(default = "default_embedding_weight")]
     pub embedding_weight: f64,
+
+    #[serde(default = "default_debounce_ms")]
+    pub debounce_ms: u64,
 }
 
 fn default_backend() -> BackendChoice {
@@ -76,6 +79,10 @@ fn default_embedding_weight() -> f64 {
     2.0
 }
 
+fn default_debounce_ms() -> u64 {
+    100
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -85,6 +92,7 @@ impl Default for Config {
             socket_path: default_socket_path(),
             keybinding: default_keybinding(),
             embedding_weight: default_embedding_weight(),
+            debounce_ms: default_debounce_ms(),
         }
     }
 }
@@ -137,6 +145,7 @@ mod tests {
         assert_eq!(config.keybinding, "ctrl-g");
         assert!(config.mongodb_connection_string.is_none());
         assert!((config.embedding_weight - 2.0).abs() < f64::EPSILON);
+        assert_eq!(config.debounce_ms, 100);
     }
 
     #[test]

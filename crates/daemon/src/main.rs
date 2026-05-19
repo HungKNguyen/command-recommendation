@@ -743,6 +743,7 @@ mod tests {
             socket_path,
             keybinding: "ctrl-g".to_string(),
             embedding_weight: 0.0,
+            debounce_ms: 100,
         }
     }
 

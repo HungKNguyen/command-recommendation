@@ -600,3 +600,168 @@ function _command_rec_accept_prediction_tab
     end
 end
 bind \t _command_rec_accept_prediction_tab
+
+# ---------------------------------------------------------------------------
+# Prefix predictions: suggest commands as the user types (ghost text)
+# ---------------------------------------------------------------------------
+
+set -g _command_rec_fish_prefix_suggestion ""
+set -g _command_rec_fish_prefix_ghost_len 0
+set -g _command_rec_fish_prefix_last_s 0
+
+# Read debounce interval from config.toml (default 100ms).
+function _command_rec_load_debounce_ms
+    set -l config_file "$HOME/.config/command-rec/config.toml"
+    if set -q XDG_CONFIG_HOME
+        set config_file "$XDG_CONFIG_HOME/command-rec/config.toml"
+    end
+    set -l ms 100
+    if test -f "$config_file"
+        set -l parsed (grep -E '^\s*debounce_ms\s*=' "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')
+        test -n "$parsed"; and set ms "$parsed"
+    end
+    echo "$ms"
+end
+set -g COMMAND_REC_DEBOUNCE_MS (_command_rec_load_debounce_ms)
+
+# Parse the first command from a SearchResponse (fast, shell-native).
+function _command_rec_parse_first_suggestion
+    set -l response "$argv[1]"
+    string match -q '*"SearchResponse"*' -- "$response"; or return
+    if string match -q '*"command":"*' -- "$response"
+        set -l work (string replace -r '.*?"command":"' '' -- "$response")
+        set -l cmd (string replace -r '".*' '' -- "$work")
+        test -n "$cmd"; and echo -n "$cmd"
+    end
+end
+
+# Query daemon for prefix match.
+function _command_rec_prefix_search
+    set -l prefix "$argv[1]"
+    set -g _command_rec_fish_prefix_suggestion ""
+
+    test -z "$prefix"; and return
+    test -S "$COMMAND_REC_SOCKET"; or return
+
+    set -l escaped_prefix (_command_rec_json_escape "$prefix")
+    set -l cwd (pwd)
+    set -l escaped_cwd (_command_rec_json_escape "$cwd")
+    set -l repo (_command_rec_git_repo)
+
+    set -l repo_json "null"
+    if test -n "$repo"
+        set -l escaped_repo (_command_rec_json_escape "$repo")
+        set repo_json "\"$escaped_repo\""
+    end
+
+    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1}"
+
+    set -l response (_command_rec_query "$request")
+    test -z "$response"; and return
+
+    set -l cmd (_command_rec_parse_first_suggestion "$response")
+
+    # Only suggest if command starts with prefix and is longer
+    if test -n "$cmd"; and string match -q "$prefix*" -- "$cmd"; and test "$cmd" != "$prefix"
+        set -g _command_rec_fish_prefix_suggestion "$cmd"
+    end
+end
+
+# Erase previously drawn ghost text.
+function _command_rec_erase_fish_ghost
+    if test "$_command_rec_fish_prefix_ghost_len" -gt 0
+        printf '\e[%dC' 0 >/dev/tty 2>/dev/null
+        printf '%*s' "$_command_rec_fish_prefix_ghost_len" "" >/dev/tty 2>/dev/null
+        printf '\e[%dD' "$_command_rec_fish_prefix_ghost_len" >/dev/tty 2>/dev/null
+        set -g _command_rec_fish_prefix_ghost_len 0
+    end
+end
+
+# Draw ghost text (dimmed suffix) after cursor.
+function _command_rec_draw_fish_ghost
+    set -l prefix "$argv[1]"
+    _command_rec_erase_fish_ghost
+    if test -n "$_command_rec_fish_prefix_suggestion"
+        if string match -q "$prefix*" -- "$_command_rec_fish_prefix_suggestion"
+            if test "$_command_rec_fish_prefix_suggestion" != "$prefix"
+                set -l suffix (string sub -s (math (string length -- "$prefix") + 1) -- "$_command_rec_fish_prefix_suggestion")
+                set -g _command_rec_fish_prefix_ghost_len (string length -- "$suffix")
+                printf '\e[2m%s\e[0m' "$suffix" >/dev/tty 2>/dev/null
+                printf '\e[%dD' (string length -- "$suffix") >/dev/tty 2>/dev/null
+            end
+        end
+    end
+end
+
+# Handler for character insertion with prefix search.
+function _command_rec_type_and_suggest
+    set -l char "$argv[1]"
+    commandline -i -- "$char"
+
+    # Debounce (seconds-based, compare with threshold in ms)
+    set -l now (date +%s)
+    set -l elapsed_ms (math "($now - $_command_rec_fish_prefix_last_s) * 1000")
+    if test "$elapsed_ms" -ge "$COMMAND_REC_DEBOUNCE_MS"
+        set -g _command_rec_fish_prefix_last_s "$now"
+        _command_rec_prefix_search (commandline)
+    end
+
+    _command_rec_draw_fish_ghost (commandline)
+end
+
+# Backspace handler with prefix search.
+function _command_rec_backspace_suggest
+    _command_rec_erase_fish_ghost
+    commandline -f backward-delete-char
+    set -g _command_rec_fish_prefix_suggestion ""
+    set -l buf (commandline)
+    if test -n "$buf"
+        _command_rec_prefix_search "$buf"
+    end
+    _command_rec_draw_fish_ghost (commandline)
+end
+
+# Right arrow handler: accept suggestion at end-of-line.
+function _command_rec_forward_char_suggest
+    set -l buf (commandline)
+    set -l cursor (commandline -C)
+    if test -n "$_command_rec_fish_prefix_suggestion"; and test "$cursor" -eq (string length -- "$buf")
+        _command_rec_erase_fish_ghost
+        commandline -r -- "$_command_rec_fish_prefix_suggestion"
+        commandline -C (string length -- "$_command_rec_fish_prefix_suggestion")
+        set -g _command_rec_fish_prefix_suggestion ""
+        set -g _command_rec_fish_prefix_ghost_len 0
+    else
+        commandline -f forward-char
+    end
+end
+
+# Bind common characters to our type-and-suggest handler.
+function _command_rec_bind_prefix_keys
+    for c in a b c d e f g h i j k l m n o p q r s t u v w x y z \
+             A B C D E F G H I J K L M N O P Q R S T U V W X Y Z \
+             0 1 2 3 4 5 6 7 8 9 - _ . / '~' :
+        bind "$c" "_command_rec_type_and_suggest '$c'"
+    end
+    bind ' ' "_command_rec_type_and_suggest ' '"
+    bind \x7f _command_rec_backspace_suggest
+    bind \e\[C _command_rec_forward_char_suggest
+end
+_command_rec_bind_prefix_keys
+
+# Update Tab handler to also accept prefix suggestions.
+function _command_rec_accept_prediction_tab
+    if test -n "$_command_rec_fish_prefix_suggestion"; and test -n (commandline)
+        _command_rec_erase_fish_ghost
+        commandline -r -- "$_command_rec_fish_prefix_suggestion"
+        commandline -C (string length -- "$_command_rec_fish_prefix_suggestion")
+        set -g _command_rec_fish_prefix_suggestion ""
+        set -g _command_rec_fish_prefix_ghost_len 0
+    else if test -z (commandline); and set -q _command_rec_fish_predictions[1]
+        commandline -r -- "$_command_rec_fish_predictions[1]"
+        set -g _command_rec_fish_predictions
+    else
+        commandline -f complete
+    end
+end
+bind \t _command_rec_accept_prediction_tab

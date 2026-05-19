@@ -628,3 +628,211 @@ _command_rec_accept_prediction() {
     _command_rec_predictions=()
     bind '"\t": complete' 2>/dev/null
 }
+
+# ---------------------------------------------------------------------------
+# Prefix predictions: suggest commands as the user types
+# ---------------------------------------------------------------------------
+
+_command_rec_prefix_suggestion=""
+_command_rec_prefix_ghost_len=0
+_command_rec_prefix_last_ns=0
+
+# Read debounce interval from config.toml (default 100ms).
+_command_rec_load_debounce_ms() {
+    local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
+    local ms=100
+    if [[ -f "$config_file" ]]; then
+        local parsed
+        parsed="$(grep -E '^\s*debounce_ms\s*=' "$config_file" 2>/dev/null | head -1 | sed 's/.*=\s*//' | tr -d ' ')"
+        [[ -n "$parsed" ]] && ms="$parsed"
+    fi
+    printf '%s' "$ms"
+}
+COMMAND_REC_DEBOUNCE_MS="$(_command_rec_load_debounce_ms)"
+
+# Parse the first command from a SearchResponse (fast, shell-native).
+_command_rec_parse_first_suggestion() {
+    local response="$1"
+    [[ "$response" == *'"SearchResponse"'* ]] || return
+    if [[ "$response" == *'"command":"'* ]]; then
+        local work="${response#*\"command\":\"}"
+        local cmd="${work%%\"*}"
+        [[ -n "$cmd" ]] && printf '%s' "$cmd"
+    fi
+}
+
+# Query daemon for prefix match and set _command_rec_prefix_suggestion.
+_command_rec_prefix_search() {
+    local prefix="$1"
+    _command_rec_prefix_suggestion=""
+
+    [[ -z "$prefix" ]] && return
+    [[ ! -S "$COMMAND_REC_SOCKET" ]] && return
+
+    local escaped_prefix
+    escaped_prefix="$(_command_rec_json_escape "$prefix")"
+    local cwd
+    cwd="$(pwd)"
+    local escaped_cwd
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
+    local repo
+    repo="$(_command_rec_git_repo)"
+    local repo_json="null"
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    fi
+
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1}"
+
+    local response
+    response="$(_command_rec_query "$request")"
+    [[ -z "$response" ]] && return
+
+    local cmd
+    cmd="$(_command_rec_parse_first_suggestion "$response")"
+
+    if [[ -n "$cmd" && "$cmd" == "$prefix"* && "$cmd" != "$prefix" ]]; then
+        _command_rec_prefix_suggestion="$cmd"
+    fi
+}
+
+# Erase any previously drawn ghost text.
+_command_rec_erase_ghost() {
+    if (( _command_rec_prefix_ghost_len > 0 )); then
+        # Overwrite ghost text with spaces, then move back
+        printf '\e[%dC' 0 >/dev/tty 2>/dev/null  # ensure position
+        local blanks=""
+        local i
+        for (( i = 0; i < _command_rec_prefix_ghost_len; i++ )); do
+            blanks+=" "
+        done
+        printf '%s' "$blanks" >/dev/tty 2>/dev/null
+        printf '\e[%dD' "$_command_rec_prefix_ghost_len" >/dev/tty 2>/dev/null
+        _command_rec_prefix_ghost_len=0
+    fi
+}
+
+# Draw ghost text (dimmed suffix) after the cursor.
+_command_rec_draw_ghost() {
+    local prefix="$1"
+    _command_rec_erase_ghost
+    if [[ -n "$_command_rec_prefix_suggestion" && "$_command_rec_prefix_suggestion" == "$prefix"* && "$_command_rec_prefix_suggestion" != "$prefix" ]]; then
+        local suffix="${_command_rec_prefix_suggestion#"$prefix"}"
+        _command_rec_prefix_ghost_len=${#suffix}
+        printf '\e[2m%s\e[0m' "$suffix" >/dev/tty 2>/dev/null
+        printf '\e[%dD' "${#suffix}" >/dev/tty 2>/dev/null
+    fi
+}
+
+# Get current time in nanoseconds (or fallback to seconds * 1e9).
+_command_rec_now_ns() {
+    if date +%s%N 2>/dev/null | grep -qE '^[0-9]+$'; then
+        date +%s%N
+    else
+        # macOS fallback: seconds * 1e9
+        local secs
+        secs="$(date +%s)"
+        printf '%s000000000' "$secs"
+    fi
+}
+
+# Handler called on each keystroke: insert char, debounce search, show ghost.
+_command_rec_do_insert() {
+    local char="$1"
+    # Insert the character at cursor position
+    if [[ "$READLINE_POINT" -eq "${#READLINE_LINE}" ]]; then
+        READLINE_LINE+="$char"
+    else
+        READLINE_LINE="${READLINE_LINE:0:$READLINE_POINT}${char}${READLINE_LINE:$READLINE_POINT}"
+    fi
+    READLINE_POINT=$((READLINE_POINT + 1))
+
+    # Debounce
+    local now
+    now="$(_command_rec_now_ns)"
+    local elapsed_ms=$(( (now - _command_rec_prefix_last_ns) / 1000000 ))
+    if (( elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
+        _command_rec_prefix_last_ns="$now"
+        _command_rec_prefix_search "$READLINE_LINE"
+    fi
+
+    _command_rec_draw_ghost "$READLINE_LINE"
+}
+
+# Backspace handler: delete char, search, show ghost.
+_command_rec_do_backspace() {
+    if [[ "$READLINE_POINT" -gt 0 ]]; then
+        _command_rec_erase_ghost
+        local before="${READLINE_LINE:0:$((READLINE_POINT - 1))}"
+        local after="${READLINE_LINE:$READLINE_POINT}"
+        READLINE_LINE="${before}${after}"
+        READLINE_POINT=$((READLINE_POINT - 1))
+        _command_rec_prefix_suggestion=""
+        if [[ -n "$READLINE_LINE" ]]; then
+            _command_rec_prefix_search "$READLINE_LINE"
+        fi
+        _command_rec_draw_ghost "$READLINE_LINE"
+    fi
+}
+
+# Right arrow handler: accept prefix suggestion at end-of-line, else move right.
+_command_rec_forward_char() {
+    if [[ -n "$_command_rec_prefix_suggestion" && "$READLINE_POINT" -eq "${#READLINE_LINE}" ]]; then
+        _command_rec_erase_ghost
+        READLINE_LINE="$_command_rec_prefix_suggestion"
+        READLINE_POINT=${#READLINE_LINE}
+        _command_rec_prefix_suggestion=""
+        _command_rec_prefix_ghost_len=0
+    elif [[ "$READLINE_POINT" -lt "${#READLINE_LINE}" ]]; then
+        READLINE_POINT=$((READLINE_POINT + 1))
+    fi
+}
+
+# Bind printable characters to our insert handler.
+_command_rec_bind_prefix_keys() {
+    local c
+    for c in {a..z} {A..Z} {0..9}; do
+        bind -x "\"$c\": _command_rec_do_insert $c"
+    done
+    bind -x '"-": _command_rec_do_insert -'
+    bind -x '"_": _command_rec_do_insert _'
+    bind -x '".": _command_rec_do_insert .'
+    bind -x '"/": _command_rec_do_insert /'
+    bind -x '"~": _command_rec_do_insert ~'
+    bind -x '":": _command_rec_do_insert :'
+    bind -x '" ": _command_rec_do_insert " "'
+    # Backspace
+    bind -x '"\C-?": _command_rec_do_backspace'
+    # Right arrow: accept suggestion or move forward
+    bind -x '"\e[C": _command_rec_forward_char'
+}
+_command_rec_bind_prefix_keys
+
+# Update Tab binding to also handle prefix suggestions.
+# Overrides the simpler binding from post-command predictions section.
+_command_rec_accept_or_complete() {
+    if [[ -n "$_command_rec_prefix_suggestion" && -n "$READLINE_LINE" ]]; then
+        _command_rec_erase_ghost
+        READLINE_LINE="$_command_rec_prefix_suggestion"
+        READLINE_POINT=${#READLINE_LINE}
+        _command_rec_prefix_suggestion=""
+        _command_rec_prefix_ghost_len=0
+    elif [[ -z "$READLINE_LINE" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
+        READLINE_LINE="${_command_rec_predictions[0]}"
+        READLINE_POINT=${#READLINE_LINE}
+        _command_rec_predictions=()
+        bind '"\t": complete' 2>/dev/null
+    else
+        # Restore normal completion for this keypress
+        _command_rec_prefix_suggestion=""
+        _command_rec_prefix_ghost_len=0
+    fi
+}
+
+# Re-bind Tab in PROMPT_COMMAND to our unified handler.
+_command_rec_bind_tab_prefix() {
+    bind -x '"\t": _command_rec_accept_or_complete'
+}
+_command_rec_bind_tab_prefix
