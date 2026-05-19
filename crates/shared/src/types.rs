@@ -44,3 +44,13 @@ pub struct Recommendation {
     /// Breakdown of how the score was computed.
     pub score_breakdown: HashMap<String, f64>,
 }
+
+/// A search candidate with full command metadata and raw backend scores.
+/// Used as an intermediate type between backend search and heuristic scoring.
+#[derive(Debug, Clone)]
+pub struct CommandCandidate {
+    /// The full command record.
+    pub command: Command,
+    /// Raw scores from the backend (e.g., fts5_rank, text_score, embedding_similarity).
+    pub raw_scores: HashMap<String, f64>,
+}

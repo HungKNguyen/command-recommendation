@@ -4,7 +4,7 @@ use std::process;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, SearchQuery};
+use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery, score_candidates};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -444,6 +444,10 @@ async fn handle_search_request(
     req: command_rec_shared::SearchRequest,
     store: &Arc<Box<dyn command_rec_shared::HistoryStore>>,
 ) -> IpcResponse {
+    let query_text = req.query.clone();
+    let current_repo = req.repo.clone();
+    let current_cwd = req.cwd.clone().unwrap_or_default();
+
     let query = SearchQuery {
         query: req.query,
         repo_filter: req.repo,
@@ -453,7 +457,14 @@ async fn handle_search_request(
     };
 
     match store.search_commands(&query).await {
-        Ok(recommendations) => {
+        Ok(candidates) => {
+            let context = ScoringContext {
+                current_repo,
+                current_cwd,
+                query: query_text,
+                now: chrono::Utc::now(),
+            };
+            let recommendations = score_candidates(candidates, &context);
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
         }
         Err(e) => {

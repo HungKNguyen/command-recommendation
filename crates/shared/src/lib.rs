@@ -2,6 +2,7 @@ pub mod config;
 pub mod embedder;
 pub mod ipc;
 pub mod mongodb_store;
+pub mod scoring;
 pub mod sqlite_store;
 pub mod storage;
 pub mod types;
@@ -12,6 +13,7 @@ pub use ipc::{
     SearchResponse, Status, StatusResponse,
 };
 pub use mongodb_store::MongoDbStore;
+pub use scoring::{score_candidates, ScoringContext};
 pub use sqlite_store::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};
-pub use types::{Command, Recommendation, SearchQuery};
+pub use types::{Command, CommandCandidate, Recommendation, SearchQuery};

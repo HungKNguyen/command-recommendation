@@ -36,6 +36,10 @@
 - `Arc<Box<dyn HistoryStore>>` for sharing store across tokio tasks
 - `SessionTracker` = `Arc<tokio::sync::Mutex<HashMap<String, String>>>` for per-session previous command tracking
 - Test helper pattern in daemon: `setup_capture_test()` + `send_and_recv()` + `make_capture()` for IPC endpoint tests
+- `CommandCandidate` is the intermediate type between backend search and scoring: carries full `Command` + `raw_scores` HashMap
+- `score_candidates()` in `scoring.rs` converts `Vec<CommandCandidate>` + `ScoringContext` → `Vec<Recommendation>`
+- Scoring weights: repo=3.0, cwd=2.0, recency=1.5, frequency=1.0, fuzzy_match=1.5
+- `HistoryStore::search_commands` returns `Vec<CommandCandidate>` (not `Vec<Recommendation>`)
 
 ---
 
@@ -198,4 +202,25 @@
   - Converting IPC types to storage types is straightforward field mapping (SearchRequest -> SearchQuery)
   - Markov prediction scoring as count/total gives probability-based ranking
   - Sorting by f64 score needs `partial_cmp` with `unwrap_or(Ordering::Equal)` for NaN safety
+---
+
+## 2026-05-19 - US-011
+- Created heuristic scoring engine in `crates/shared/src/scoring.rs`
+- Added `CommandCandidate` type to `types.rs`: carries full `Command` + `raw_scores` HashMap
+- Changed `HistoryStore::search_commands` return type from `Vec<Recommendation>` to `Vec<CommandCandidate>`
+- Updated SQLite backend `search_commands` to return full command metadata (cwd, repo, timestamp, etc.)
+- Updated MongoDB backend `vector_search` and `text_search` to return `CommandCandidate` using `doc_to_command`
+- Scoring formula: repo_match (3.0) + cwd_match (2.0) + recency (1.5) + frequency (1.0) + fuzzy_match (1.5)
+- Recency uses exponential decay with 24-hour half-life
+- Frequency normalized against max frequency in result set
+- Fuzzy match: exact substring match (0.5-1.0), word-level prefix overlap fallback
+- Raw backend scores preserved in breakdown with `raw_` prefix
+- Integrated scoring into daemon's `handle_search_request`
+- 13 new scoring tests, 74 total tests passing, typecheck passes
+- Files changed: crates/shared/src/types.rs, crates/shared/src/storage.rs, crates/shared/src/scoring.rs (new), crates/shared/src/sqlite_store.rs, crates/shared/src/mongodb_store.rs, crates/shared/src/lib.rs, crates/daemon/src/main.rs, crates/daemon/Cargo.toml, prd.json
+- **Learnings for future iterations:**
+  - Changing `HistoryStore` trait return type requires updating both backends + all callers
+  - `"".contains("")` returns true in Rust - always guard fuzzy match with empty check
+  - Scoring weights are constants at module level for easy tuning later
+  - `CommandCandidate` as intermediate type cleanly separates backend search from ranking
 ---

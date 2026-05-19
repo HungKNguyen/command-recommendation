@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 
 use crate::storage::{HistoryStore, StorageError, Transition};
-use crate::types::{Command, Recommendation, SearchQuery};
+use crate::types::{Command, CommandCandidate, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
 pub struct SqliteStore {
@@ -133,7 +133,7 @@ impl HistoryStore for SqliteStore {
     async fn search_commands(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<Recommendation>, StorageError> {
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
         let conn = self.conn.lock().map_err(|e| {
             StorageError::Database(format!("lock poisoned: {e}"))
         })?;
@@ -148,7 +148,7 @@ impl HistoryStore for SqliteStore {
             .join(" ");
 
         let mut sql = String::from(
-            "SELECT c.command, f.rank
+            "SELECT c.command, c.cwd, c.repo, c.timestamp, c.exit_code, c.session_id, f.rank
              FROM commands_fts f
              JOIN commands c ON c.id = f.rowid
              WHERE commands_fts MATCH ?1",
@@ -179,20 +179,35 @@ impl HistoryStore for SqliteStore {
         let rows = stmt
             .query_map(params_refs.as_slice(), |row| {
                 let cmd: String = row.get(0)?;
-                let rank: f64 = row.get(1)?;
-                Ok((cmd, rank))
+                let cwd: String = row.get(1)?;
+                let repo: Option<String> = row.get(2)?;
+                let ts_str: String = row.get(3)?;
+                let exit_code: i32 = row.get(4)?;
+                let session_id: String = row.get(5)?;
+                let rank: f64 = row.get(6)?;
+                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, rank))
             })
             .map_err(map_db_err)?;
 
         let mut results = Vec::new();
         for row in rows {
-            let (cmd, rank) = row.map_err(map_db_err)?;
-            let mut score_breakdown = std::collections::HashMap::new();
-            score_breakdown.insert("fts5_rank".to_string(), -rank);
-            results.push(Recommendation {
-                command: cmd,
-                score: -rank, // FTS5 rank is negative (lower = better), invert for score
-                score_breakdown,
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, rank) =
+                row.map_err(map_db_err)?;
+            let timestamp: DateTime<Utc> = ts_str
+                .parse()
+                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("fts5_rank".to_string(), -rank);
+            results.push(CommandCandidate {
+                command: Command {
+                    command: cmd,
+                    cwd,
+                    repo,
+                    timestamp,
+                    exit_code,
+                    session_id,
+                },
+                raw_scores,
             });
         }
 
@@ -400,7 +415,7 @@ mod tests {
 
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|r| r.command.contains("cargo")));
+        assert!(results.iter().all(|r| r.command.command.contains("cargo")));
     }
 
     #[tokio::test]
@@ -426,7 +441,7 @@ mod tests {
 
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command, "cargo build");
+        assert_eq!(results[0].command.command, "cargo build");
     }
 
     #[tokio::test]
@@ -477,10 +492,9 @@ mod tests {
 
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|r| r.command.contains("cargo")));
+        assert!(results.iter().all(|r| r.command.command.contains("cargo")));
         // FTS5 rank scores should be positive (we invert)
-        assert!(results.iter().all(|r| r.score > 0.0));
-        assert!(results.iter().all(|r| r.score_breakdown.contains_key("fts5_rank")));
+        assert!(results.iter().all(|r| r.raw_scores["fts5_rank"] > 0.0));
     }
 
     #[tokio::test]
@@ -506,7 +520,7 @@ mod tests {
 
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command, "cargo build");
+        assert_eq!(results[0].command.command, "cargo build");
     }
 
     #[tokio::test]
@@ -532,7 +546,7 @@ mod tests {
 
         let results = store.search_commands(&query).await.unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].command, "npm install");
+        assert_eq!(results[0].command.command, "npm install");
     }
 
     #[tokio::test]

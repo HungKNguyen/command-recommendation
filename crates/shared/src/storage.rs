@@ -1,4 +1,4 @@
-use crate::types::{Command, Recommendation, SearchQuery};
+use crate::types::{Command, CommandCandidate, SearchQuery};
 use async_trait::async_trait;
 use thiserror::Error;
 
@@ -31,7 +31,8 @@ pub trait HistoryStore: Send + Sync {
     async fn save_command(&self, command: &Command) -> Result<(), StorageError>;
 
     /// Search for commands matching the given query.
-    async fn search_commands(&self, query: &SearchQuery) -> Result<Vec<Recommendation>, StorageError>;
+    /// Returns candidates with full command metadata and raw backend scores.
+    async fn search_commands(&self, query: &SearchQuery) -> Result<Vec<CommandCandidate>, StorageError>;
 
     /// Get all commands for a given session, ordered by timestamp.
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError>;

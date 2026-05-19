@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use crate::embedder;
 use crate::storage::{HistoryStore, StorageError, Transition};
-use crate::types::{Command, Recommendation, SearchQuery};
+use crate::types::{Command, CommandCandidate, SearchQuery};
 
 /// MongoDB Atlas-backed implementation of the HistoryStore trait.
 pub struct MongoDbStore {
@@ -145,7 +145,7 @@ impl MongoDbStore {
     async fn vector_search(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<Recommendation>, StorageError> {
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
         use futures_util::StreamExt;
 
         let query_embedding = embedder::embed_text(&query.query);
@@ -185,16 +185,15 @@ impl MongoDbStore {
         let mut results = Vec::new();
         while let Some(doc_result) = cursor.next().await {
             let doc = doc_result.map_err(map_db_err)?;
-            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let command = doc_to_command(&doc)?;
             let vector_score = doc.get_f64("vector_score").unwrap_or(0.0);
 
-            let mut score_breakdown = std::collections::HashMap::new();
-            score_breakdown.insert("embedding_similarity".to_string(), vector_score);
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("embedding_similarity".to_string(), vector_score);
 
-            results.push(Recommendation {
+            results.push(CommandCandidate {
                 command,
-                score: vector_score,
-                score_breakdown,
+                raw_scores,
             });
         }
 
@@ -205,7 +204,7 @@ impl MongoDbStore {
     async fn text_search(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<Recommendation>, StorageError> {
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
         use futures_util::StreamExt;
 
         let mut filter = doc! {
@@ -231,16 +230,15 @@ impl MongoDbStore {
         let mut results = Vec::new();
         while let Some(doc_result) = cursor.next().await {
             let doc = doc_result.map_err(map_db_err)?;
-            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let command = doc_to_command(&doc)?;
             let text_score = doc.get_f64("text_score").unwrap_or(0.0);
 
-            let mut score_breakdown = std::collections::HashMap::new();
-            score_breakdown.insert("text_score".to_string(), text_score);
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("text_score".to_string(), text_score);
 
-            results.push(Recommendation {
+            results.push(CommandCandidate {
                 command,
-                score: text_score,
-                score_breakdown,
+                raw_scores,
             });
         }
 
@@ -259,7 +257,7 @@ impl HistoryStore for MongoDbStore {
     async fn search_commands(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<Recommendation>, StorageError> {
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
         // Try vector search first, fall back to text search if unavailable
         match self.vector_search(query).await {
             Ok(results) => Ok(results),

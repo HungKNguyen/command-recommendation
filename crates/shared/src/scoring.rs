@@ -1,0 +1,338 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+
+use crate::types::{CommandCandidate, Recommendation};
+
+/// Context for the current search session, used by the scoring engine.
+pub struct ScoringContext {
+    /// The current git repository root, if any.
+    pub current_repo: Option<String>,
+    /// The current working directory.
+    pub current_cwd: String,
+    /// The search query text.
+    pub query: String,
+    /// The current time (for recency scoring).
+    pub now: DateTime<Utc>,
+}
+
+// Scoring weights
+const REPO_WEIGHT: f64 = 3.0;
+const CWD_WEIGHT: f64 = 2.0;
+const RECENCY_WEIGHT: f64 = 1.5;
+const FREQUENCY_WEIGHT: f64 = 1.0;
+const FUZZY_MATCH_WEIGHT: f64 = 1.5;
+
+// Recency decay: half-life in hours (score halves every 24 hours)
+const RECENCY_HALF_LIFE_HOURS: f64 = 24.0;
+
+/// Score and rank a set of command candidates using heuristic signals.
+///
+/// Takes raw search results (with backend scores) and re-ranks them based on:
+/// - Same repo match (significant boost)
+/// - Same cwd match (medium boost)
+/// - Recency (exponential decay)
+/// - Frequency (how many times the command appears in results for this repo)
+/// - Fuzzy text match against the query
+pub fn score_candidates(
+    candidates: Vec<CommandCandidate>,
+    context: &ScoringContext,
+) -> Vec<Recommendation> {
+    // Count frequency: how many times each command text appears (proxy for frequency in repo)
+    let mut freq_map: HashMap<String, usize> = HashMap::new();
+    for c in &candidates {
+        *freq_map.entry(c.command.command.clone()).or_insert(0) += 1;
+    }
+    let max_freq = freq_map.values().copied().max().unwrap_or(1).max(1) as f64;
+
+    let mut recommendations: Vec<Recommendation> = candidates
+        .into_iter()
+        .map(|c| score_single(c, context, &freq_map, max_freq))
+        .collect();
+
+    // Sort by combined score descending
+    recommendations
+        .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    recommendations
+}
+
+fn score_single(
+    candidate: CommandCandidate,
+    context: &ScoringContext,
+    freq_map: &HashMap<String, usize>,
+    max_freq: f64,
+) -> Recommendation {
+    let mut breakdown: HashMap<String, f64> = HashMap::new();
+
+    // 1. Repo match: significant boost if command was run in the same repo
+    let repo_score = if let (Some(ref current), Some(ref cmd_repo)) =
+        (&context.current_repo, &candidate.command.repo)
+    {
+        if current == cmd_repo {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    breakdown.insert("repo_match".to_string(), repo_score * REPO_WEIGHT);
+
+    // 2. CWD match: medium boost if command was run in the same directory
+    let cwd_score = if candidate.command.cwd == context.current_cwd {
+        1.0
+    } else {
+        0.0
+    };
+    breakdown.insert("cwd_match".to_string(), cwd_score * CWD_WEIGHT);
+
+    // 3. Recency: exponential decay based on time since command was run
+    let hours_ago = (context.now - candidate.command.timestamp).num_seconds() as f64 / 3600.0;
+    let recency_score = (-(hours_ago.max(0.0)) * (2.0_f64.ln() / RECENCY_HALF_LIFE_HOURS)).exp();
+    breakdown.insert("recency".to_string(), recency_score * RECENCY_WEIGHT);
+
+    // 4. Frequency: normalized count of how often this command appears
+    let freq = *freq_map.get(&candidate.command.command).unwrap_or(&0) as f64;
+    let frequency_score = freq / max_freq;
+    breakdown.insert("frequency".to_string(), frequency_score * FREQUENCY_WEIGHT);
+
+    // 5. Fuzzy text match: simple similarity between query and command text
+    let fuzzy_score = fuzzy_match_score(&context.query, &candidate.command.command);
+    breakdown.insert("fuzzy_match".to_string(), fuzzy_score * FUZZY_MATCH_WEIGHT);
+
+    // Include raw backend scores in breakdown
+    for (key, value) in &candidate.raw_scores {
+        breakdown.insert(format!("raw_{key}"), *value);
+    }
+
+    let total: f64 = breakdown
+        .iter()
+        .filter(|(k, _)| !k.starts_with("raw_"))
+        .map(|(_, v)| v)
+        .sum();
+
+    Recommendation {
+        command: candidate.command.command,
+        score: total,
+        score_breakdown: breakdown,
+    }
+}
+
+/// Compute a fuzzy match score between query and command text.
+/// Returns a value between 0.0 and 1.0.
+fn fuzzy_match_score(query: &str, command: &str) -> f64 {
+    let query_lower = query.to_lowercase();
+    let cmd_lower = command.to_lowercase();
+
+    if query_lower.is_empty() || cmd_lower.is_empty() {
+        return 0.0;
+    }
+
+    // Exact substring match gets highest score
+    if cmd_lower.contains(&query_lower) {
+        // Score based on how much of the command the query covers
+        let coverage = query_lower.len() as f64 / cmd_lower.len().max(1) as f64;
+        return (0.5 + 0.5 * coverage).min(1.0);
+    }
+
+    // Word-level overlap scoring
+    let query_words: Vec<&str> = query_lower.split_whitespace().collect();
+    let cmd_words: Vec<&str> = cmd_lower.split_whitespace().collect();
+
+    let mut matches = 0;
+    for qw in &query_words {
+        for cw in &cmd_words {
+            if cw.starts_with(qw) || qw.starts_with(cw) {
+                matches += 1;
+                break;
+            }
+        }
+    }
+
+    matches as f64 / query_words.len().max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Command;
+    use chrono::{Duration, Utc};
+
+    fn make_candidate(
+        cmd: &str,
+        cwd: &str,
+        repo: Option<&str>,
+        hours_ago: i64,
+        raw_score: f64,
+    ) -> CommandCandidate {
+        let now = Utc::now();
+        CommandCandidate {
+            command: Command {
+                command: cmd.to_string(),
+                cwd: cwd.to_string(),
+                repo: repo.map(|s| s.to_string()),
+                timestamp: now - Duration::hours(hours_ago),
+                exit_code: 0,
+                session_id: "test".to_string(),
+            },
+            raw_scores: HashMap::from([("fts5_rank".to_string(), raw_score)]),
+        }
+    }
+
+    fn default_context() -> ScoringContext {
+        ScoringContext {
+            current_repo: Some("/my-repo".to_string()),
+            current_cwd: "/my-repo/src".to_string(),
+            query: "cargo".to_string(),
+            now: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn test_same_repo_boost() {
+        let ctx = default_context();
+        let candidates = vec![
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+            make_candidate("cargo build", "/other/src", Some("/other-repo"), 1, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results.len(), 2);
+        // Same repo should score higher
+        assert!(results[0].score > results[1].score);
+        assert!(results[0].score_breakdown["repo_match"] > 0.0);
+        assert_eq!(results[1].score_breakdown["repo_match"], 0.0);
+    }
+
+    #[test]
+    fn test_same_cwd_boost() {
+        let ctx = default_context();
+        let candidates = vec![
+            make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+            make_candidate("cargo test", "/my-repo/tests", Some("/my-repo"), 1, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        // Same cwd should score higher
+        assert!(results[0].score_breakdown["cwd_match"] > 0.0);
+        assert_eq!(results[1].score_breakdown["cwd_match"], 0.0);
+    }
+
+    #[test]
+    fn test_recency_decay() {
+        let ctx = default_context();
+        let candidates = vec![
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 0, 1.0),
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 48, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        // More recent command should have higher recency score
+        assert!(results[0].score_breakdown["recency"] > results[1].score_breakdown["recency"]);
+    }
+
+    #[test]
+    fn test_frequency_boost() {
+        let ctx = default_context();
+        // "cargo build" appears 3 times, "cargo test" appears once
+        let candidates = vec![
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 2, 1.0),
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 3, 1.0),
+            make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        // Find the cargo build and cargo test entries
+        let build_freq = results
+            .iter()
+            .find(|r| r.command == "cargo build")
+            .unwrap()
+            .score_breakdown["frequency"];
+        let test_freq = results
+            .iter()
+            .find(|r| r.command == "cargo test")
+            .unwrap()
+            .score_breakdown["frequency"];
+        // cargo build has 3/3 = 1.0 frequency, cargo test has 1/3 frequency
+        assert!(build_freq > test_freq);
+    }
+
+    #[test]
+    fn test_fuzzy_match_exact_substring() {
+        let score = fuzzy_match_score("cargo", "cargo build --release");
+        assert!(score > 0.5);
+    }
+
+    #[test]
+    fn test_fuzzy_match_prefix() {
+        let score = fuzzy_match_score("car", "cargo build");
+        // "car" is a prefix of "cargo" but not full word match; word-level overlap
+        assert!(score > 0.0);
+    }
+
+    #[test]
+    fn test_fuzzy_match_no_match() {
+        let score = fuzzy_match_score("python", "cargo build");
+        assert_eq!(score, 0.0);
+    }
+
+    #[test]
+    fn test_fuzzy_match_empty_query() {
+        let score = fuzzy_match_score("", "cargo build");
+        assert_eq!(score, 0.0);
+    }
+
+    #[test]
+    fn test_results_sorted_by_score() {
+        let ctx = default_context();
+        let candidates = vec![
+            // Low score: different repo, old, different cwd
+            make_candidate("cargo run", "/other", Some("/other"), 100, 0.5),
+            // High score: same repo, recent, same cwd
+            make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 0, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results[0].command, "cargo build");
+        assert!(results[0].score >= results[1].score);
+    }
+
+    #[test]
+    fn test_empty_candidates() {
+        let ctx = default_context();
+        let results = score_candidates(vec![], &ctx);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_raw_scores_preserved_in_breakdown() {
+        let ctx = default_context();
+        let candidates = vec![make_candidate(
+            "cargo build",
+            "/my-repo/src",
+            Some("/my-repo"),
+            1,
+            0.75,
+        )];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results[0].score_breakdown["raw_fts5_rank"], 0.75);
+    }
+
+    #[test]
+    fn test_no_repo_context() {
+        let ctx = ScoringContext {
+            current_repo: None,
+            current_cwd: "/home/user".to_string(),
+            query: "ls".to_string(),
+            now: Utc::now(),
+        };
+        let candidates = vec![make_candidate("ls -la", "/home/user", None, 0, 1.0)];
+
+        let results = score_candidates(candidates, &ctx);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].score_breakdown["repo_match"], 0.0);
+    }
+}
