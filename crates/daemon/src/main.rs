@@ -390,7 +390,7 @@ mod tests {
     use crate::daemon::handle_connection;
     use crate::handler::SessionTracker;
     use command_rec_shared::{
-        CaptureCommand, IpcRequest, IpcResponse, PredictNext, SearchRequest, Status,
+        Command, IpcRequest, IpcResponse, PredictNext, SearchQuery, Status,
         generate_session_id,
     };
     use chrono::Utc;
@@ -589,12 +589,13 @@ mod tests {
         assert!(matches!(resp1, IpcResponse::StatusResponse(_)));
 
         // Send SearchRequest
-        let req2 = IpcRequest::SearchRequest(SearchRequest {
+        let req2 = IpcRequest::SearchRequest(SearchQuery {
             query: "cargo".to_string(),
             repo: None,
             cwd: None,
             previous_command: None,
             limit: 5,
+            candidate_pool_size: None,
         });
         let mut msg2 = serde_json::to_string(&req2).unwrap();
         msg2.push('\n');
@@ -673,7 +674,7 @@ mod tests {
     }
 
     fn make_capture(command: &str, session_id: &str, repo: Option<&str>) -> IpcRequest {
-        IpcRequest::CaptureCommand(CaptureCommand {
+        IpcRequest::CaptureCommand(Command {
             command: command.to_string(),
             cwd: "/home/user/project".to_string(),
             repo: repo.map(|s| s.to_string()),
@@ -799,12 +800,13 @@ mod tests {
         send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo run", "sess-1", Some("/repo"))).await;
 
         // Search for "cargo"
-        let req = IpcRequest::SearchRequest(SearchRequest {
+        let req = IpcRequest::SearchRequest(SearchQuery {
             query: "cargo".to_string(),
             repo: None,
             cwd: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: None,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -832,12 +834,13 @@ mod tests {
         send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo-b"))).await;
 
         // Search with repo context — DB returns all, scoring ranks same-repo higher
-        let req = IpcRequest::SearchRequest(SearchRequest {
+        let req = IpcRequest::SearchRequest(SearchQuery {
             query: "cargo".to_string(),
             repo: Some("/repo-a".to_string()),
             cwd: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: None,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -859,12 +862,13 @@ mod tests {
         let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
 
         // Search with no commands stored
-        let req = IpcRequest::SearchRequest(SearchRequest {
+        let req = IpcRequest::SearchRequest(SearchQuery {
             query: "nonexistent".to_string(),
             repo: None,
             cwd: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: None,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -944,7 +948,7 @@ mod tests {
     async fn test_capture_rejects_empty_session_id() {
         let (mut writer, mut buf_reader, handle, _store, _tracker) = setup_capture_test().await;
 
-        let req = IpcRequest::CaptureCommand(CaptureCommand {
+        let req = IpcRequest::CaptureCommand(Command {
             command: "ls".to_string(),
             cwd: "/home/user".to_string(),
             repo: None,
@@ -973,7 +977,7 @@ mod tests {
 
         let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
 
-        let req = IpcRequest::CaptureCommand(CaptureCommand {
+        let req = IpcRequest::CaptureCommand(Command {
             command: "echo hello".to_string(),
             cwd: "/home/user".to_string(),
             repo: None,
@@ -1119,12 +1123,13 @@ mod tests {
         send_and_recv(&mut writer, &mut buf_reader, &make_capture("cargo test", "sess-1", Some("/repo"))).await;
 
         // Search with empty query
-        let req = IpcRequest::SearchRequest(SearchRequest {
+        let req = IpcRequest::SearchRequest(SearchQuery {
             query: "".to_string(),
             repo: None,
             cwd: None,
             previous_command: None,
             limit: 10,
+            candidate_pool_size: None,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 

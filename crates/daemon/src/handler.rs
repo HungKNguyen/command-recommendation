@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use command_rec_shared::{
-    score_candidates, Command, IpcRequest, IpcResponse, Recommendation,
-    ScoringContext, SearchQuery,
+    score_candidates, Command, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery,
 };
 use tokio::sync::Mutex;
 
@@ -47,25 +46,16 @@ pub async fn process_request(
 }
 
 async fn handle_capture_command(
-    capture: command_rec_shared::CaptureCommand,
+    command: Command,
     store: &Arc<dyn command_rec_shared::HistoryStore>,
     session_tracker: &SessionTracker,
 ) -> IpcResponse {
-    if let Err(e) = validate_session_id(&capture.session_id) {
+    if let Err(e) = validate_session_id(&command.session_id) {
         tracing::warn!("Invalid session ID in CaptureCommand: {e}");
         return IpcResponse::Error {
             message: format!("invalid session_id: {e}"),
         };
     }
-
-    let command = Command {
-        command: capture.command.clone(),
-        cwd: capture.cwd.clone(),
-        repo: capture.repo.clone(),
-        timestamp: capture.timestamp,
-        exit_code: capture.exit_code,
-        session_id: capture.session_id.clone(),
-    };
 
     if let Err(e) = store.save_command(&command).await {
         tracing::error!("Failed to save command: {e}");
@@ -75,42 +65,35 @@ async fn handle_capture_command(
     }
 
     let mut tracker = session_tracker.lock().await;
-    if let Some(prev_command) = tracker.get(&capture.session_id) {
-        let repo = capture.repo.as_deref().unwrap_or("");
-        let cwd = &capture.cwd;
+    if let Some(prev_command) = tracker.get(&command.session_id) {
+        let repo = command.repo.as_deref().unwrap_or("");
+        let cwd = &command.cwd;
         if let Err(e) = store
-            .record_transition(repo, cwd, prev_command, &capture.command)
+            .record_transition(repo, cwd, prev_command, &command.command)
             .await
         {
             tracing::warn!("Failed to record transition: {e}");
         }
     }
 
-    tracker.insert(capture.session_id.clone(), capture.command.clone());
+    tracker.insert(command.session_id.clone(), command.command.clone());
 
     IpcResponse::Ack
 }
 
 pub async fn handle_search_request(
-    req: command_rec_shared::SearchRequest,
+    mut query: SearchQuery,
     store: &Arc<dyn command_rec_shared::HistoryStore>,
     scoring_weights: &command_rec_shared::ScoringWeights,
 ) -> IpcResponse {
-    let query_text = req.query.clone();
-    let current_repo = req.repo.clone();
-    let current_cwd = req.cwd.clone().unwrap_or_default();
-    let previous_command = req.previous_command.clone();
+    let pool_size = query.candidate_pool_size.unwrap_or(scoring_weights.candidate_pool_size);
+    query.candidate_pool_size = Some(pool_size);
 
-    let query = SearchQuery {
-        query: req.query,
-        repo_filter: req.repo,
-        cwd_filter: req.cwd,
-        previous_command: previous_command.clone(),
-        limit: req.limit,
-        candidate_pool_size: scoring_weights.candidate_pool_size,
-    };
+    let query_text = query.query.clone();
+    let current_repo = query.repo.clone();
+    let current_cwd = query.cwd.clone().unwrap_or_default();
 
-    let markov_transitions = if let Some(ref prev_cmd) = previous_command {
+    let markov_transitions = if let Some(ref prev_cmd) = query.previous_command {
         let repo = current_repo.as_deref().unwrap_or("");
         match store.get_transitions(repo, prev_cmd).await {
             Ok(transitions) => transitions,

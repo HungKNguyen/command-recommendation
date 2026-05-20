@@ -174,11 +174,11 @@ async fn handle_search(
 
     let query = SearchQuery {
         query: params.q.clone(),
-        repo_filter: repo.clone(),
-        cwd_filter: params.cwd.clone(),
+        repo: repo.clone(),
+        cwd: params.cwd.clone(),
         previous_command: params.previous_command.clone(),
         limit: params.limit,
-        candidate_pool_size: state.config.scoring.candidate_pool_size,
+        candidate_pool_size: Some(state.config.scoring.candidate_pool_size),
     };
 
     let (candidates, debug_info) = state
@@ -360,7 +360,7 @@ async fn handle_pipeline_search(
         now: chrono::Utc::now(),
         weights: weights.clone(),
         limit: params.limit,
-        candidate_pool_size: state.config.scoring.candidate_pool_size,
+        candidate_pool_size: Some(state.config.scoring.candidate_pool_size),
     };
 
     let (results, pipeline_docs) = mongo

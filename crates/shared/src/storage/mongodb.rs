@@ -333,7 +333,7 @@ impl HistoryStore for MongoDbStore {
         &self,
         query: &SearchQuery,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
-        let search_limit = query.candidate_pool_size;
+        let search_limit = query.candidate_pool_size.unwrap_or(200);
 
         // Empty query: return recent commands (no text search needed)
         if query.query.trim().is_empty() {
@@ -393,7 +393,7 @@ impl HistoryStore for MongoDbStore {
   {{ "$sort": {{ "timestamp": -1 }} }},
   {{ "$limit": {} }}
 ])"#,
-                query.candidate_pool_size
+                query.candidate_pool_size.unwrap_or(200)
             )
         } else {
             format!(
@@ -406,7 +406,7 @@ impl HistoryStore for MongoDbStore {
   {{ "$limit": {} }}
 ])"#,
                 query.query.replace('"', r#"\""#),
-                query.candidate_pool_size
+                query.candidate_pool_size.unwrap_or(200)
             )
         };
 

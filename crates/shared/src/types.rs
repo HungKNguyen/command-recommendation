@@ -24,16 +24,20 @@ pub struct Command {
 pub struct SearchQuery {
     /// The search text to match against commands.
     pub query: String,
-    /// Filter results to commands run in this git repo.
-    pub repo_filter: Option<String>,
-    /// Filter results to commands run in this directory.
-    pub cwd_filter: Option<String>,
+    /// Current git repo (used by scoring engine for repo_match signal, not as a DB filter).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Current working directory (used by scoring engine for cwd_match signal, not as a DB filter).
+    #[serde(default)]
+    pub cwd: Option<String>,
     /// The previously executed command (for Markov chain context).
     pub previous_command: Option<String>,
     /// Maximum number of results to return.
     pub limit: usize,
     /// Number of candidates to fetch from the database before scoring.
-    pub candidate_pool_size: usize,
+    /// None means use the default from config.
+    #[serde(default)]
+    pub candidate_pool_size: Option<usize>,
 }
 
 /// A scored command recommendation.

@@ -209,4 +209,56 @@ mod tests {
             "Expected 'cargo build' closer to 'cargo build --release' than to 'git push' (ab={sim_ab}, ac={sim_ac})"
         );
     }
+
+    /// Compare our Rust embeddings against Python sentence-transformers reference output.
+    /// Reference generated via:
+    ///   model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+    ///   model.encode(text, normalize_embeddings=True)
+    #[test]
+    fn test_matches_python_reference() {
+        let reference_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap()
+            .join("tests/reference_embeddings.json");
+
+        let reference_json = std::fs::read_to_string(&reference_path)
+            .expect("reference_embeddings.json not found — run the Python script first");
+        let reference: std::collections::HashMap<String, Vec<f64>> =
+            serde_json::from_str(&reference_json).unwrap();
+
+        let embedder = SentenceEmbedder::new().unwrap();
+
+        for (text, python_emb) in &reference {
+            let rust_emb = embedder.embed(text).unwrap();
+            assert_eq!(rust_emb.len(), python_emb.len(), "dimension mismatch for '{text}'");
+
+            // Cosine similarity (both are L2-normalized, so dot product = cosine sim)
+            let cosine_sim: f64 = rust_emb.iter()
+                .zip(python_emb.iter())
+                .map(|(r, p)| *r as f64 * p)
+                .sum();
+
+            // Max absolute element-wise difference
+            let max_diff: f64 = rust_emb.iter()
+                .zip(python_emb.iter())
+                .map(|(r, p)| (*r as f64 - p).abs())
+                .fold(0.0_f64, f64::max);
+
+            // Mean absolute difference
+            let mean_diff: f64 = rust_emb.iter()
+                .zip(python_emb.iter())
+                .map(|(r, p)| (*r as f64 - p).abs())
+                .sum::<f64>() / rust_emb.len() as f64;
+
+            println!("{text:35}  cosine={cosine_sim:.6}  max_diff={max_diff:.6}  mean_diff={mean_diff:.8}");
+
+            assert!(
+                cosine_sim > 0.99,
+                "Cosine similarity too low for '{text}': {cosine_sim:.6} (expected > 0.99)"
+            );
+            assert!(
+                max_diff < 0.05,
+                "Max element diff too large for '{text}': {max_diff:.6} (expected < 0.05)"
+            );
+        }
+    }
 }

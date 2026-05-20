@@ -14,8 +14,8 @@ pub use embedder::{Embedder, EmbedderError};
 #[cfg(feature = "neural-embeddings")]
 pub use embedder::{SentenceEmbedder, EMBEDDING_DIM};
 pub use ipc::{
-    CaptureCommand, IpcRequest, IpcResponse, PredictNext, PredictNextResponse, SearchRequest,
-    SearchResponse, Status, StatusResponse,
+    IpcRequest, IpcResponse, PredictNext, PredictNextResponse, SearchResponse, Status,
+    StatusResponse,
 };
 pub use storage::mongodb::MongoDbStore;
 #[cfg(feature = "mongo-pipeline")]

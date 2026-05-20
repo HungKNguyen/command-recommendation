@@ -1,28 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::Recommendation;
-
-/// A command captured by a shell plugin, sent to the daemon for storage.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CaptureCommand {
-    pub command: String,
-    pub cwd: String,
-    pub repo: Option<String>,
-    pub timestamp: DateTime<Utc>,
-    pub exit_code: i32,
-    pub session_id: String,
-}
-
-/// A search request from a shell plugin to the daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
-    pub repo: Option<String>,
-    pub cwd: Option<String>,
-    pub previous_command: Option<String>,
-    pub limit: usize,
-}
+use crate::types::{Command, Recommendation, SearchQuery};
 
 /// The daemon's response to a SearchRequest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,8 +39,8 @@ pub struct StatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IpcRequest {
-    CaptureCommand(CaptureCommand),
-    SearchRequest(SearchRequest),
+    CaptureCommand(Command),
+    SearchRequest(SearchQuery),
     PredictNext(PredictNext),
     Status(Status),
 }
@@ -81,11 +59,12 @@ pub enum IpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use std::collections::HashMap;
 
     #[test]
     fn test_capture_command_serialization() {
-        let msg = IpcRequest::CaptureCommand(CaptureCommand {
+        let msg = IpcRequest::CaptureCommand(Command {
             command: "cargo build".to_string(),
             cwd: "/home/user/project".to_string(),
             repo: Some("/home/user/project".to_string()),
@@ -106,12 +85,13 @@ mod tests {
 
     #[test]
     fn test_search_request_serialization() {
-        let msg = IpcRequest::SearchRequest(SearchRequest {
+        let msg = IpcRequest::SearchRequest(SearchQuery {
             query: "cargo".to_string(),
             repo: Some("/home/user/project".to_string()),
             cwd: None,
             previous_command: Some("git status".to_string()),
             limit: 10,
+            candidate_pool_size: None,
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
@@ -255,12 +235,13 @@ mod tests {
         // Messages are JSON with newline delimiter
         let messages = vec![
             IpcRequest::Status(Status {}),
-            IpcRequest::SearchRequest(SearchRequest {
+            IpcRequest::SearchRequest(SearchQuery {
                 query: "test".to_string(),
                 repo: None,
                 cwd: None,
                 previous_command: None,
                 limit: 5,
+                candidate_pool_size: None,
             }),
         ];
 

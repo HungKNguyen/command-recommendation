@@ -451,7 +451,7 @@ impl HistoryStore for SqliteStore {
                 StorageError::Database(format!("lock poisoned: {e}"))
             })?;
 
-            let search_limit = query.candidate_pool_size;
+            let search_limit = query.candidate_pool_size.unwrap_or(200);
 
             // Empty query: return recent commands (no text search needed)
             if query.query.trim().is_empty() {
@@ -502,7 +502,7 @@ impl HistoryStore for SqliteStore {
         let raw_query = if query.query.trim().is_empty() {
             format!(
                 "SELECT ... FROM commands GROUP BY command ORDER BY MAX(id) DESC LIMIT {}",
-                query.candidate_pool_size
+                query.candidate_pool_size.unwrap_or(200)
             )
         } else {
             let fts_query = query
@@ -527,7 +527,7 @@ impl HistoryStore for SqliteStore {
                  JOIN commands latest ON latest.id = sub.latest_id \
                  ORDER BY sub.best_rank \
                  LIMIT {}",
-                query.candidate_pool_size
+                query.candidate_pool_size.unwrap_or(200)
             )
         };
 
@@ -858,11 +858,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -883,14 +883,14 @@ mod tests {
             .await
             .unwrap();
 
-        // repo_filter is set, but DB no longer filters — both repos returned
+        // repo is set, but DB does not filter by it — both repos returned
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: Some("/project".to_string()),
-            cwd_filter: None,
+            repo: Some("/project".to_string()),
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -997,11 +997,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1024,14 +1024,14 @@ mod tests {
             .await
             .unwrap();
 
-        // repo_filter is set but DB does not filter — both repos returned
+        // repo is set but DB does not filter by it — both repos returned
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: Some("/repo-a".to_string()),
-            cwd_filter: None,
+            repo: Some("/repo-a".to_string()),
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1051,14 +1051,14 @@ mod tests {
             .await
             .unwrap();
 
-        // cwd_filter is set but DB does not filter — both cwds returned
+        // cwd is set but DB does not filter by it — both cwds returned
         let query = SearchQuery {
             query: "npm".to_string(),
-            repo_filter: None,
-            cwd_filter: Some("/home/user/web".to_string()),
+            repo: None,
+            cwd: Some("/home/user/web".to_string()),
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1080,11 +1080,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "dock".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1102,11 +1102,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "python".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1169,11 +1169,11 @@ mod tests {
         // Pool size 15: should return at most 15 candidates regardless of limit
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 5,
-            candidate_pool_size: 15,
+            candidate_pool_size: Some(15),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1182,11 +1182,11 @@ mod tests {
         // Pool size 200: returns all 50 (pool is larger than available commands)
         let query2 = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 1,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results2 = store.search_commands(&query2).await.unwrap();
@@ -1273,11 +1273,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1317,11 +1317,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "cargo".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1351,11 +1351,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1385,11 +1385,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1428,11 +1428,11 @@ mod tests {
 
         let query = SearchQuery {
             query: "".to_string(),
-            repo_filter: None,
-            cwd_filter: None,
+            repo: None,
+            cwd: None,
             previous_command: None,
             limit: 10,
-            candidate_pool_size: 200,
+            candidate_pool_size: Some(200),
         };
 
         let results = store.search_commands(&query).await.unwrap();
