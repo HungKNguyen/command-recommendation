@@ -89,10 +89,14 @@ _command_rec_git_repo() {
 _command_rec_timestamp() {
     if command -v gdate >/dev/null 2>&1; then
         gdate -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
-    elif date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null | grep -q 'Z$'; then
-        date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
     else
-        date -u +"%Y-%m-%dT%H:%M:%SZ"
+        local ts
+        ts="$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null)"
+        if [[ "$ts" == *N* ]]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ"
+        else
+            printf '%s' "$ts"
+        fi
     fi
 }
 
@@ -135,50 +139,47 @@ _command_rec_prompt_command() {
 
     _command_rec_capturing=1
 
-    # Run capture in background to avoid blocking the prompt
-    (
-        _command_rec_ensure_daemon || exit
+    _command_rec_ensure_daemon || return
 
-        local cwd
-        cwd="$(pwd)"
-        local repo
-        repo="$(_command_rec_git_repo)"
-        local timestamp
-        timestamp="$(_command_rec_timestamp)"
+    local cwd
+    cwd="$(pwd)"
+    local repo
+    repo="$(_command_rec_git_repo)"
+    local timestamp
+    timestamp="$(_command_rec_timestamp)"
 
-        local escaped_cmd
-        escaped_cmd="$(_command_rec_json_escape "$cmd")"
-        local escaped_cwd
-        escaped_cwd="$(_command_rec_json_escape "$cwd")"
+    local escaped_cmd
+    escaped_cmd="$(_command_rec_json_escape "$cmd")"
+    local escaped_cwd
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
 
-        local repo_json
-        if [[ -n "$repo" ]]; then
-            local escaped_repo
-            escaped_repo="$(_command_rec_json_escape "$repo")"
-            repo_json="\"$escaped_repo\""
-        else
-            repo_json="null"
-        fi
+    local repo_json
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    else
+        repo_json="null"
+    fi
 
-        local json="{\"type\":\"CaptureCommand\",\"command\":\"$escaped_cmd\",\"cwd\":\"$escaped_cwd\",\"repo\":$repo_json,\"timestamp\":\"$timestamp\",\"exit_code\":$exit_code,\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
+    local json="{\"type\":\"CaptureCommand\",\"command\":\"$escaped_cmd\",\"cwd\":\"$escaped_cwd\",\"repo\":$repo_json,\"timestamp\":\"$timestamp\",\"exit_code\":$exit_code,\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
 
-        _command_rec_send "$json"
-    ) &
-    disown 2>/dev/null
+    _command_rec_send "$json"
 
     _command_rec_capturing=0
 
     if [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
-        # Restore default Tab binding from any previous prediction cycle
-        bind '"\t": complete' 2>/dev/null
+        # Restore default bindings from any previous prediction cycle
+        _command_rec_restore_prediction_bindings
 
         # Fetch and display predictions for the next command (synchronous, < 10ms)
         _command_rec_fetch_predictions "$cmd"
         _command_rec_show_predictions
 
-        # Bind Tab to prediction acceptance if predictions are available
+        # Bind Tab and Alt-number choices to prediction acceptance if available
         if (( ${#_command_rec_predictions[@]} > 0 )); then
             bind -x '"\t": _command_rec_accept_prediction'
+            _command_rec_bind_prediction_choices
         fi
     fi
 }
@@ -519,6 +520,7 @@ _command_rec_bind_overlay() {
 # ---------------------------------------------------------------------------
 
 _command_rec_predictions=()
+_COMMAND_REC_MAX_PREDICTION_CHOICES=9
 
 # Parse PredictNextResponse JSON, outputting one command per line.
 # Uses shell parameter expansion for speed (< 1ms, no external process).
@@ -570,6 +572,7 @@ _command_rec_fetch_predictions() {
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         _command_rec_predictions+=("$line")
+        (( ${#_command_rec_predictions[@]} >= _COMMAND_REC_MAX_PREDICTION_CHOICES )) && break
     done <<< "$parsed"
 }
 
@@ -577,22 +580,47 @@ _command_rec_fetch_predictions() {
 _command_rec_show_predictions() {
     (( ${#_command_rec_predictions[@]} == 0 )) && return
 
-    local msg="  > ${_command_rec_predictions[0]}"
+    printf '\e[2mcommand-rec suggestions:\e[0m\n'
+    printf '  \e[1;36m[Tab / Alt-1]\e[0m  %s\n' "${_command_rec_predictions[0]}"
     local i
     for (( i = 1; i < ${#_command_rec_predictions[@]}; i++ )); do
-        msg+=" | ${_command_rec_predictions[$i]}"
+        printf '  \e[1;36m[Alt-%d]\e[0m        %s\n' "$((i + 1))" "${_command_rec_predictions[$i]}"
     done
-    printf '\e[2m%s\e[0m\n' "$msg"
+}
+
+_command_rec_restore_prediction_bindings() {
+    if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" ]]; then
+        bind -x '"\t": _command_rec_accept_or_complete' 2>/dev/null
+    else
+        bind '"\t": complete' 2>/dev/null
+    fi
+    local i
+    for i in 1 2 3 4 5 6 7 8 9; do
+        bind "\"\e$i\": digit-argument" 2>/dev/null
+    done
+}
+
+_command_rec_bind_prediction_choices() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9; do
+        bind -x "\"\e$i\": _command_rec_accept_prediction_index $i"
+    done
+}
+
+_command_rec_accept_prediction_index() {
+    local idx="$1"
+    local arr_idx=$((idx - 1))
+    if [[ -z "$READLINE_LINE" ]] && (( arr_idx >= 0 && arr_idx < ${#_command_rec_predictions[@]} )); then
+        READLINE_LINE="${_command_rec_predictions[$arr_idx]}"
+        READLINE_POINT=${#READLINE_LINE}
+    fi
+    _command_rec_predictions=()
+    _command_rec_restore_prediction_bindings
 }
 
 # Accept the first prediction and restore default Tab binding.
 _command_rec_accept_prediction() {
-    if [[ -z "$READLINE_LINE" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
-        READLINE_LINE="${_command_rec_predictions[0]}"
-        READLINE_POINT=${#READLINE_LINE}
-    fi
-    _command_rec_predictions=()
-    bind '"\t": complete' 2>/dev/null
+    _command_rec_accept_prediction_index 1
 }
 
 # ---------------------------------------------------------------------------
@@ -680,14 +708,14 @@ _command_rec_erase_ghost() {
     fi
 }
 
-# Draw ghost text (dimmed suffix) after the cursor.
+# Draw ghost text suffix after the cursor.
 _command_rec_draw_ghost() {
     local prefix="$1"
     _command_rec_erase_ghost
     if [[ -n "$_command_rec_prefix_suggestion" && "$_command_rec_prefix_suggestion" == "$prefix"* && "$_command_rec_prefix_suggestion" != "$prefix" ]]; then
         local suffix="${_command_rec_prefix_suggestion#"$prefix"}"
         _command_rec_prefix_ghost_len=${#suffix}
-        printf '\e[2m%s\e[0m' "$suffix" >/dev/tty 2>/dev/null
+        printf '%s' "$suffix" >/dev/tty 2>/dev/null
         printf '\e[%dD' "${#suffix}" >/dev/tty 2>/dev/null
     fi
 }
@@ -719,7 +747,7 @@ _command_rec_do_insert() {
     local now
     now="$(_command_rec_now_ns)"
     local elapsed_ms=$(( (now - _command_rec_prefix_last_ns) / 1000000 ))
-    if (( elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
+    if (( _command_rec_prefix_last_ns == 0 || elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
         _command_rec_prefix_last_ns="$now"
         _command_rec_prefix_search "$READLINE_LINE"
     fi
@@ -786,7 +814,7 @@ _command_rec_accept_or_complete() {
         READLINE_LINE="${_command_rec_predictions[0]}"
         READLINE_POINT=${#READLINE_LINE}
         _command_rec_predictions=()
-        bind '"\t": complete' 2>/dev/null
+        _command_rec_restore_prediction_bindings
     else
         _command_rec_prefix_suggestion=""
         _command_rec_prefix_ghost_len=0

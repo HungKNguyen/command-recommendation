@@ -115,10 +115,13 @@ end
 function _command_rec_timestamp
     if command -q gdate
         gdate -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
-    else if date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null | string match -q '*Z'
-        date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
     else
-        date -u +"%Y-%m-%dT%H:%M:%SZ"
+        set -l ts (date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null)
+        if string match -q '*N*' -- "$ts"
+            date -u +"%Y-%m-%dT%H:%M:%SZ"
+        else
+            echo -n "$ts"
+        end
     end
 end
 
@@ -170,9 +173,7 @@ function _command_rec_postexec --on-event fish_postexec
         return
     end
 
-    # Run capture in background to avoid blocking the prompt
-    _command_rec_capture "$cmd" "$exit_code" &
-    disown 2>/dev/null
+    _command_rec_capture "$cmd" "$exit_code"
 
     # Fetch predictions for the next command (synchronous, < 10ms)
     if test "$COMMAND_REC_ENABLE_PREDICTIONS" = "true"
@@ -498,6 +499,7 @@ end
 # ---------------------------------------------------------------------------
 
 set -g _command_rec_fish_predictions
+set -g _COMMAND_REC_FISH_MAX_PREDICTION_CHOICES 9
 
 # Parse PredictNextResponse JSON, outputting one command per line.
 # Uses fish string operations for speed (< 1ms, no external process).
@@ -545,6 +547,7 @@ function _command_rec_fetch_predictions
     for line in $parsed
         test -z "$line"; and continue
         set -a _command_rec_fish_predictions "$line"
+        test (count $_command_rec_fish_predictions) -ge "$_COMMAND_REC_FISH_MAX_PREDICTION_CHOICES"; and break
     end
 end
 
@@ -552,13 +555,13 @@ end
 function _command_rec_show_predictions
     test (count $_command_rec_fish_predictions) -eq 0; and return
 
-    set -l msg "  > $_command_rec_fish_predictions[1]"
+    printf '\e[2mcommand-rec suggestions:\e[0m\n'
+    printf '  \e[1;36m[Tab / Alt-1]\e[0m  %s\n' "$_command_rec_fish_predictions[1]"
     set -l idx 2
     while test "$idx" -le (count $_command_rec_fish_predictions)
-        set msg "$msg | $_command_rec_fish_predictions[$idx]"
+        printf '  \e[1;36m[Alt-%d]\e[0m        %s\n' "$idx" "$_command_rec_fish_predictions[$idx]"
         set idx (math "$idx + 1")
     end
-    printf '\e[2m%s\e[0m\n' "$msg"
 end
 
 # Tab binding is registered below alongside ghost text handling.
@@ -645,7 +648,7 @@ function _command_rec_erase_fish_ghost
     end
 end
 
-# Draw ghost text (dimmed suffix) after cursor.
+# Draw ghost text suffix after cursor.
 function _command_rec_draw_fish_ghost
     set -l prefix "$argv[1]"
     _command_rec_erase_fish_ghost
@@ -654,7 +657,7 @@ function _command_rec_draw_fish_ghost
             if test "$_command_rec_fish_prefix_suggestion" != "$prefix"
                 set -l suffix (string sub -s (math (string length -- "$prefix") + 1) -- "$_command_rec_fish_prefix_suggestion")
                 set -g _command_rec_fish_prefix_ghost_len (string length -- "$suffix")
-                printf '\e[2m%s\e[0m' "$suffix" >/dev/tty 2>/dev/null
+                printf '%s' "$suffix" >/dev/tty 2>/dev/null
                 printf '\e[%dD' (string length -- "$suffix") >/dev/tty 2>/dev/null
             end
         end
@@ -670,7 +673,7 @@ function _command_rec_type_and_suggest
     if test "$_command_rec_fish_has_nanoseconds" = "true"
         set -l now_ns (date +%s%N)
         set -l elapsed_ms (math "($now_ns - $_command_rec_fish_prefix_last_ms * 1000000) / 1000000")
-        if test "$elapsed_ms" -ge "$COMMAND_REC_DEBOUNCE_MS"
+        if test "$_command_rec_fish_prefix_last_ms" -eq 0; or test "$elapsed_ms" -ge "$COMMAND_REC_DEBOUNCE_MS"
             set -g _command_rec_fish_prefix_last_ms (math "$now_ns / 1000000")
             _command_rec_prefix_search (commandline)
         end
@@ -679,7 +682,7 @@ function _command_rec_type_and_suggest
         set -l now_s (date +%s)
         set -l threshold (math "max($COMMAND_REC_DEBOUNCE_MS, 1000)")
         set -l elapsed_ms (math "($now_s * 1000 - $_command_rec_fish_prefix_last_ms)")
-        if test "$elapsed_ms" -ge "$threshold"
+        if test "$_command_rec_fish_prefix_last_ms" -eq 0; or test "$elapsed_ms" -ge "$threshold"
             set -g _command_rec_fish_prefix_last_ms (math "$now_s * 1000")
             _command_rec_prefix_search (commandline)
         end
@@ -731,6 +734,17 @@ if test "$COMMAND_REC_ENABLE_GHOST_TEXT" = "true"
 end
 
 # Update Tab handler to also accept prefix suggestions.
+function _command_rec_accept_prediction_index
+    set -l idx "$argv[1]"
+    if test -z (commandline); and set -q _command_rec_fish_predictions[$idx]
+        commandline -r -- "$_command_rec_fish_predictions[$idx]"
+        commandline -C (string length -- "$_command_rec_fish_predictions[$idx]")
+        set -g _command_rec_fish_predictions
+    else
+        commandline -f repaint
+    end
+end
+
 function _command_rec_accept_prediction_tab
     if test -n "$_command_rec_fish_prefix_suggestion"; and test -n (commandline)
         _command_rec_erase_fish_ghost
@@ -739,12 +753,20 @@ function _command_rec_accept_prediction_tab
         set -g _command_rec_fish_prefix_suggestion ""
         set -g _command_rec_fish_prefix_ghost_len 0
     else if test -z (commandline); and set -q _command_rec_fish_predictions[1]
-        commandline -r -- "$_command_rec_fish_predictions[1]"
-        set -g _command_rec_fish_predictions
+        _command_rec_accept_prediction_index 1
     else
         commandline -f complete
     end
 end
 if test "$COMMAND_REC_ENABLE_GHOST_TEXT" = "true"; or test "$COMMAND_REC_ENABLE_PREDICTIONS" = "true"
     bind \t _command_rec_accept_prediction_tab
+    bind \e1 "_command_rec_accept_prediction_index 1"
+    bind \e2 "_command_rec_accept_prediction_index 2"
+    bind \e3 "_command_rec_accept_prediction_index 3"
+    bind \e4 "_command_rec_accept_prediction_index 4"
+    bind \e5 "_command_rec_accept_prediction_index 5"
+    bind \e6 "_command_rec_accept_prediction_index 6"
+    bind \e7 "_command_rec_accept_prediction_index 7"
+    bind \e8 "_command_rec_accept_prediction_index 8"
+    bind \e9 "_command_rec_accept_prediction_index 9"
 end

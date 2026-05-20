@@ -411,18 +411,18 @@ pub fn run(config: Config, port: u16) {
     rt.block_on(async move {
         let store: Arc<dyn HistoryStore> = match config.backend {
             BackendChoice::Sqlite => {
-                let embedder_opt = None;
+                #[allow(unused_mut)]
+                let mut embedder_opt: Option<Arc<dyn command_rec_shared::Embedder>> = None;
                 #[cfg(feature = "neural-embeddings")]
-                let embedder_opt = {
+                {
                     use command_rec_shared::{Embedder, SentenceEmbedder};
                     match SentenceEmbedder::new() {
-                        Ok(e) => Some(Arc::new(e) as Arc<dyn Embedder>),
+                        Ok(e) => embedder_opt = Some(Arc::new(e) as Arc<dyn Embedder>),
                         Err(e) => {
                             eprintln!("Warning: could not load embedder: {e}");
-                            None
                         }
                     }
-                };
+                }
                 Arc::new(
                     SqliteStore::open(&config.sqlite_db_path, embedder_opt)
                         .expect("Failed to open SQLite database"),

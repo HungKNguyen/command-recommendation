@@ -32,9 +32,20 @@ cargo build --release
 
 # With neural embeddings (adds semantic search via all-MiniLM-L6-v2)
 cargo build --release --features neural-embeddings
+
+# macOS: add accelerate for faster embedding inference via Apple's BLAS
+cargo build --release --features neural-embeddings,accelerate
 ```
 
-The binary is at `target/release/command-rec`.
+Install to make `command-rec` available globally:
+
+```bash
+# Option A: cargo install (puts binary in ~/.cargo/bin/, usually already in $PATH)
+cargo install --path crates/daemon --features neural-embeddings,accelerate
+
+# Option B: symlink from the build output
+ln -s $(pwd)/target/release/command-rec /usr/local/bin/command-rec
+```
 
 On first run with `neural-embeddings`, the daemon downloads the model weights (~91MB) from Hugging Face Hub. They are cached in `~/.cache/huggingface/hub/` for subsequent runs.
 

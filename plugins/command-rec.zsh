@@ -105,10 +105,14 @@ _command_rec_git_repo() {
 _command_rec_timestamp() {
     if command -v gdate >/dev/null 2>&1; then
         gdate -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
-    elif date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null | grep -q 'Z$'; then
-        date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
     else
-        date -u +"%Y-%m-%dT%H:%M:%SZ"
+        local ts
+        ts="$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null)"
+        if [[ "$ts" == *N* ]]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ"
+        else
+            printf '%s' "$ts"
+        fi
     fi
 }
 
@@ -142,35 +146,31 @@ _command_rec_precmd() {
     # Skip empty commands and common navigation
     [[ -z "${cmd// /}" ]] && return
 
-    # Run capture in background to avoid blocking the prompt
-    {
-        _command_rec_ensure_daemon || return
+    _command_rec_ensure_daemon || return
 
-        local cwd="$PWD"
-        local repo
-        repo="$(_command_rec_git_repo)"
-        local timestamp
-        timestamp="$(_command_rec_timestamp)"
+    local cwd="$PWD"
+    local repo
+    repo="$(_command_rec_git_repo)"
+    local timestamp
+    timestamp="$(_command_rec_timestamp)"
 
-        local escaped_cmd
-        escaped_cmd="$(_command_rec_json_escape "$cmd")"
-        local escaped_cwd
-        escaped_cwd="$(_command_rec_json_escape "$cwd")"
+    local escaped_cmd
+    escaped_cmd="$(_command_rec_json_escape "$cmd")"
+    local escaped_cwd
+    escaped_cwd="$(_command_rec_json_escape "$cwd")"
 
-        local repo_json
-        if [[ -n "$repo" ]]; then
-            local escaped_repo
-            escaped_repo="$(_command_rec_json_escape "$repo")"
-            repo_json="\"$escaped_repo\""
-        else
-            repo_json="null"
-        fi
+    local repo_json
+    if [[ -n "$repo" ]]; then
+        local escaped_repo
+        escaped_repo="$(_command_rec_json_escape "$repo")"
+        repo_json="\"$escaped_repo\""
+    else
+        repo_json="null"
+    fi
 
-        local json="{\"type\":\"CaptureCommand\",\"command\":\"$escaped_cmd\",\"cwd\":\"$escaped_cwd\",\"repo\":$repo_json,\"timestamp\":\"$timestamp\",\"exit_code\":$exit_code,\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
+    local json="{\"type\":\"CaptureCommand\",\"command\":\"$escaped_cmd\",\"cwd\":\"$escaped_cwd\",\"repo\":$repo_json,\"timestamp\":\"$timestamp\",\"exit_code\":$exit_code,\"session_id\":\"$COMMAND_REC_SESSION_ID\"}"
 
-        _command_rec_send "$json"
-    } &
-    disown 2>/dev/null
+    _command_rec_send "$json"
 
     # Fetch predictions for the next command (synchronous, < 10ms)
     [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]] && _command_rec_fetch_predictions "$cmd"
@@ -520,6 +520,7 @@ _command_rec_bind_overlay() {
 # ---------------------------------------------------------------------------
 
 typeset -ga _command_rec_predictions=()
+typeset -gi _COMMAND_REC_MAX_PREDICTION_CHOICES=9
 
 # Parse PredictNextResponse JSON, outputting one command per line.
 # Uses shell parameter expansion for speed (< 1ms, no external process).
@@ -570,16 +571,19 @@ _command_rec_fetch_predictions() {
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         _command_rec_predictions+=("$line")
+        (( ${#_command_rec_predictions[@]} >= _COMMAND_REC_MAX_PREDICTION_CHOICES )) && break
     done <<< "$parsed"
 }
 
 # Display predictions via ZLE message area (auto-cleared on first keypress).
 _command_rec_show_predictions_zle() {
     if (( ${#_command_rec_predictions[@]} > 0 )); then
-        local msg="  > ${_command_rec_predictions[1]}"
+        local msg=$'command-rec suggestions:\n'
+        msg+="  [Tab / Alt-1]  ${_command_rec_predictions[1]}"
         local i
         for (( i = 2; i <= ${#_command_rec_predictions[@]}; i++ )); do
-            msg+=" | ${_command_rec_predictions[$i]}"
+            msg+=$'\n'
+            msg+="  [Alt-$i]        ${_command_rec_predictions[$i]}"
         done
         zle -M "$msg"
     fi
@@ -609,6 +613,10 @@ fi
 typeset -g _command_rec_prefix_suggestion=""
 typeset -g _command_rec_prefix_last_time=0
 
+_command_rec_clear_ghost_highlight() {
+    region_highlight=( "${region_highlight[@]:#*memo=command-rec-ghost}" )
+}
+
 # Read debounce interval from config.toml (default 100ms).
 _command_rec_load_debounce_ms() {
     local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/command-rec/config.toml"
@@ -622,6 +630,17 @@ _command_rec_load_debounce_ms() {
 }
 typeset -g COMMAND_REC_DEBOUNCE_MS
 COMMAND_REC_DEBOUNCE_MS="$(_command_rec_load_debounce_ms)"
+
+# Current time in milliseconds. EPOCHREALTIME may be unavailable until
+# zsh/datetime is loaded, so fall back to second precision.
+_command_rec_now_ms() {
+    zmodload zsh/datetime 2>/dev/null || true
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        printf '%.0f' $(( EPOCHREALTIME * 1000 ))
+    else
+        printf '%s000' "$(date +%s)"
+    fi
+}
 
 # Parse the first command from a SearchResponse (fast, shell-native).
 _command_rec_parse_first_suggestion() {
@@ -673,10 +692,18 @@ _command_rec_prefix_search() {
 
 # Update POSTDISPLAY with ghost text suffix.
 _command_rec_update_postdisplay() {
+    _command_rec_clear_ghost_highlight
+
     if [[ -n "$_command_rec_prefix_suggestion" && -n "$BUFFER" && "$_command_rec_prefix_suggestion" == "$BUFFER"* ]]; then
         local suffix="${_command_rec_prefix_suggestion#"$BUFFER"}"
+        local start=${#BUFFER}
+        local end=$(( start + ${#suffix} ))
+
+        # POSTDISPLAY is managed by zle; style it with region_highlight instead
+        # of raw ANSI bytes, which can render literally after edits.
         # shellcheck disable=SC2034
-        POSTDISPLAY=$'\e[2m'"$suffix"$'\e[0m'
+        POSTDISPLAY="$suffix"
+        region_highlight+=( "$start $end fg=8 memo=command-rec-ghost" )
     else
         # shellcheck disable=SC2034
         POSTDISPLAY=""
@@ -687,10 +714,10 @@ _command_rec_update_postdisplay() {
 _command_rec_self_insert_widget() {
     zle .self-insert
 
-    # Debounce check (EPOCHREALTIME is in seconds as float)
-    local now="$EPOCHREALTIME"
-    local elapsed_ms=$(( (now - _command_rec_prefix_last_time) * 1000 ))
-    if (( elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
+    local now
+    now="$(_command_rec_now_ms)"
+    local elapsed_ms=$(( now - _command_rec_prefix_last_time ))
+    if (( _command_rec_prefix_last_time == 0 || elapsed_ms >= COMMAND_REC_DEBOUNCE_MS )); then
         _command_rec_prefix_last_time="$now"
         _command_rec_prefix_search "$BUFFER"
     fi
@@ -723,6 +750,7 @@ if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" ]]; then
             _command_rec_prefix_suggestion=""
             # shellcheck disable=SC2034
             POSTDISPLAY=""
+            _command_rec_clear_ghost_highlight
         else
             zle .forward-char
         fi
@@ -731,6 +759,21 @@ if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" ]]; then
 fi
 
 # Tab widget: prefix suggestion > post-command prediction > default completion.
+_command_rec_accept_prediction_index() {
+    local idx="$1"
+    if [[ -z "$BUFFER" ]] && (( idx >= 1 && idx <= ${#_command_rec_predictions[@]} )); then
+        # shellcheck disable=SC2034
+        LBUFFER="${_command_rec_predictions[$idx]}"
+        # shellcheck disable=SC2034
+        RBUFFER=""
+        _command_rec_predictions=()
+        zle reset-prompt
+        return 0
+    fi
+    zle -M ""
+    return 1
+}
+
 _command_rec_accept_prediction() {
     if [[ -n "$_command_rec_prefix_suggestion" && -n "$BUFFER" ]]; then
         # Accept prefix suggestion
@@ -741,14 +784,10 @@ _command_rec_accept_prediction() {
         _command_rec_prefix_suggestion=""
         # shellcheck disable=SC2034
         POSTDISPLAY=""
+        _command_rec_clear_ghost_highlight
     elif [[ -z "$BUFFER" ]] && (( ${#_command_rec_predictions[@]} > 0 )); then
         # Accept post-command prediction
-        # shellcheck disable=SC2034
-        LBUFFER="${_command_rec_predictions[1]}"
-        # shellcheck disable=SC2034
-        RBUFFER=""
-        _command_rec_predictions=()
-        zle reset-prompt
+        _command_rec_accept_prediction_index 1
     else
         zle expand-or-complete
     fi
@@ -756,4 +795,19 @@ _command_rec_accept_prediction() {
 if [[ "$COMMAND_REC_ENABLE_GHOST_TEXT" == "true" || "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
     zle -N _command_rec_accept_prediction
     bindkey '\t' _command_rec_accept_prediction
+
+    _command_rec_accept_prediction_alt_digit() {
+        local idx="${KEYS[-1]}"
+        _command_rec_accept_prediction_index "$idx" || zle digit-argument
+    }
+    zle -N _command_rec_accept_prediction_alt_digit
+    bindkey '^[1' _command_rec_accept_prediction_alt_digit
+    bindkey '^[2' _command_rec_accept_prediction_alt_digit
+    bindkey '^[3' _command_rec_accept_prediction_alt_digit
+    bindkey '^[4' _command_rec_accept_prediction_alt_digit
+    bindkey '^[5' _command_rec_accept_prediction_alt_digit
+    bindkey '^[6' _command_rec_accept_prediction_alt_digit
+    bindkey '^[7' _command_rec_accept_prediction_alt_digit
+    bindkey '^[8' _command_rec_accept_prediction_alt_digit
+    bindkey '^[9' _command_rec_accept_prediction_alt_digit
 fi
