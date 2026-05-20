@@ -39,6 +39,7 @@ cargo test -p command-rec-shared test_fts5_search
 ```
 
 Expected test counts:
+
 - Without `neural-embeddings`: 122 tests (27 daemon + 95 shared)
 - With `neural-embeddings`: 126 tests (27 daemon + 99 shared)
 
@@ -89,35 +90,36 @@ HTML reports are generated in `target/criterion/`. Open `target/criterion/report
 
 ### What's benchmarked
 
-| Group | What it measures | DB required |
-|-------|-----------------|-------------|
-| `score_candidates` | Scoring engine at 10–1000 candidates (pure CPU, no DB) | No |
-| `fuzzy_match_score` | Per-call fuzzy text matching | No |
-| `save_command` | SQLite insert + FTS5 trigger | No (in-memory) |
-| `fts5_search` | FTS5 search at 1k/10k/50k rows × 6 query types | No (in-memory) |
-| `empty_query` | Recent commands path (Ctrl-G on open) at 1k/10k/50k rows | No (in-memory) |
-| `search_and_score` | Full pipeline: FTS5 retrieval + scoring at 1k/10k/50k rows | No (in-memory) |
-| `record_transition` | Markov transition upsert | No (in-memory) |
-| `embedding_inference` | Model inference latency by query length | No (needs `neural-embeddings` feature) |
-| `save_command_with_embedding` | Insert with embedding computation | No (needs `neural-embeddings` feature) |
-| `hybrid_search` | FTS5 + sqlite-vec vector search at 500/2k rows | No (needs `neural-embeddings` feature) |
-| `mongodb` | All operations against MongoDB | Yes (`BENCH_MONGODB` env var) |
-| `mongo_pipeline` | MongoDB aggregation pipeline scoring (all 7 signals in DB), pipeline vs Rust comparison | Yes (`BENCH_MONGODB` + `mongo-pipeline` feature) |
+| Group                         | What it measures                                                                        | DB required                                      |
+| ----------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `score_candidates`            | Scoring engine at 10–1000 candidates (pure CPU, no DB)                                  | No                                               |
+| `fuzzy_match_score`           | Per-call fuzzy text matching                                                            | No                                               |
+| `save_command`                | SQLite insert + FTS5 trigger                                                            | No (in-memory)                                   |
+| `fts5_search`                 | FTS5 search at 1k/10k/50k rows × 6 query types                                          | No (in-memory)                                   |
+| `empty_query`                 | Recent commands path (Ctrl-G on open) at 1k/10k/50k rows                                | No (in-memory)                                   |
+| `search_and_score`            | Full pipeline: FTS5 retrieval + scoring at 1k/10k/50k rows                              | No (in-memory)                                   |
+| `record_transition`           | Markov transition upsert                                                                | No (in-memory)                                   |
+| `embedding_inference`         | Model inference latency by query length                                                 | No (needs `neural-embeddings` feature)           |
+| `save_command_with_embedding` | Insert with embedding computation                                                       | No (needs `neural-embeddings` feature)           |
+| `hybrid_search`               | FTS5 + sqlite-vec vector search at 500/2k rows                                          | No (needs `neural-embeddings` feature)           |
+| `mongodb`                     | All operations against MongoDB                                                          | Yes (`BENCH_MONGODB` env var)                    |
+| `mongo_pipeline`              | MongoDB aggregation pipeline scoring (all 7 signals in DB), pipeline vs Rust comparison | Yes (`BENCH_MONGODB` + `mongo-pipeline` feature) |
 
 ### Query types in search benchmarks
 
-| Name | Example | Purpose |
-|------|---------|---------|
-| `single_word` | `cargo` | Broad FTS5 match, many hits |
-| `short_prefix` | `gi` | Prefix expansion, tests FTS5 wildcard |
-| `multi_word` | `git commit` | Multi-token AND query |
-| `long_query` | `docker compose up` | Specific multi-token query |
-| `fts5_miss` | `zyxwvut` | Zero FTS5 hits (measures index-miss cost) |
-| `semantic_only` | `start containers` | Zero FTS5 hits, but would match via embeddings. Without `neural-embeddings`, same as `fts5_miss`. With it, exercises the vector search path. |
+| Name            | Example             | Purpose                                                                                                                                      |
+| --------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `single_word`   | `cargo`             | Broad FTS5 match, many hits                                                                                                                  |
+| `short_prefix`  | `gi`                | Prefix expansion, tests FTS5 wildcard                                                                                                        |
+| `multi_word`    | `git commit`        | Multi-token AND query                                                                                                                        |
+| `long_query`    | `docker compose up` | Specific multi-token query                                                                                                                   |
+| `fts5_miss`     | `zyxwvut`           | Zero FTS5 hits (measures index-miss cost)                                                                                                    |
+| `semantic_only` | `start containers`  | Zero FTS5 hits, but would match via embeddings. Without `neural-embeddings`, same as `fts5_miss`. With it, exercises the vector search path. |
 
 ### DB sizes
 
 SQLite benchmarks seed in-memory databases with realistic command distributions:
+
 - **1,000 rows** — light usage
 - **10,000 rows** — moderate usage
 - **50,000 rows** — matches the default `max_commands` retention limit
@@ -184,6 +186,7 @@ xdg-open target/criterion/report/index.html  # Linux
 ```
 
 Each benchmark gets a page with:
+
 - **PDF/CDF plots** — distribution of iteration times
 - **Regression plot** — iteration time vs. sample size (should be flat)
 - **Comparison violin plot** — current vs. previous run (if available)
@@ -201,41 +204,41 @@ MacBook (Apple Silicon), MongoDB 8.2.9 local. Your results will vary.
 
 **Search latency (retrieval + scoring):**
 
-| Operation | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k | Mongo pipeline 5k |
-|-----------|-----------|------------|------------|------------|-------------------|
-| Single word (`cargo`) | 146us | 907us | 4.6ms | 2.1ms | 2.7ms |
-| Multi word (`git commit`) | 81us | 352us | 1.6ms | 3.7ms | 4.7ms |
-| Empty query | 91us | 407us | 1.8ms | 2.8ms | 4.7ms |
-| No-match query | 24us | 23us | 23us | 114us | 412us |
+| Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k | Mongo pipeline 5k |
+| ------------------------- | --------- | ---------- | ---------- | ---------- | ----------------- |
+| Single word (`cargo`)     | 146us     | 907us      | 4.6ms      | 2.1ms      | 2.7ms             |
+| Multi word (`git commit`) | 81us      | 352us      | 1.6ms      | 3.7ms      | 4.7ms             |
+| Empty query               | 91us      | 407us      | 1.8ms      | 2.8ms      | 4.7ms             |
+| No-match query            | 24us      | 23us       | 23us       | 114us      | 412us             |
 
 **Write operations:**
 
-| Operation | SQLite | MongoDB |
-|-----------|--------|---------|
-| Save command | 27us | 69us |
-| Record transition | 11us | 76us |
+| Operation         | SQLite | MongoDB |
+| ----------------- | ------ | ------- |
+| Save command      | 27us   | 69us    |
+| Record transition | 11us   | 76us    |
 
 **Scoring engine (pure CPU, no DB):**
 
-| Candidates | Time |
-|-----------|------|
-| 10 | 15us |
-| 200 | 282us |
-| 1000 | 1.5ms |
+| Candidates | Time  |
+| ---------- | ----- |
+| 10         | 15us  |
+| 200        | 282us |
+| 1000       | 1.5ms |
 
 **Pipeline vs Rust scoring (MongoDB 5k, same query):**
 
-| Path | Time |
-|------|------|
+| Path                                 | Time  |
+| ------------------------------------ | ----- |
 | MongoDB pipeline (all scoring in DB) | 2.8ms |
-| MongoDB retrieval + Rust scoring | 2.3ms |
+| MongoDB retrieval + Rust scoring     | 2.3ms |
 
 **Embedding inference (+ `accelerate` on macOS):**
 
-| Query length | Time |
-|-------------|------|
-| Short (`cargo`) | 3.0ms |
-| Medium (`git commit -m 'fix'`) | 5.0ms |
+| Query length                              | Time  |
+| ----------------------------------------- | ----- |
+| Short (`cargo`)                           | 3.0ms |
+| Medium (`git commit -m 'fix'`)            | 5.0ms |
 | Long (`docker compose ... up -d --build`) | 6.4ms |
 
 All search paths complete well under 10ms at typical data sizes. The 100ms ghost-text debounce provides ample headroom. Embedding model inference (~3-6ms) is the largest single cost when enabled.
@@ -254,6 +257,7 @@ command-rec demo --port 3000
 ```
 
 Open `http://localhost:3000`. Features:
+
 - Live search with configurable context (repo, cwd, previous command)
 - Per-signal score breakdown table with color coding
 - Weight sliders for instant re-ranking (no DB round-trip)
@@ -314,8 +318,8 @@ command-recommendation/
 
 ## Feature Flags
 
-| Flag | What it enables |
-|------|----------------|
-| `neural-embeddings` | Sentence-transformer model, sqlite-vec virtual table, embedding computation on save/search |
-| `accelerate` | Apple Accelerate framework for faster model inference (macOS only, must combine with `neural-embeddings`) |
-| `mongo-pipeline` | MongoDB aggregation pipeline scoring — all 7 signals computed inside MongoDB. Adds pipeline toggle to the debug server UI. |
+| Flag                | What it enables                                                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `neural-embeddings` | Sentence-transformer model, sqlite-vec virtual table, embedding computation on save/search                                 |
+| `accelerate`        | Apple Accelerate framework for faster model inference (macOS only, must combine with `neural-embeddings`)                  |
+| `mongo-pipeline`    | MongoDB aggregation pipeline scoring — all 7 signals computed inside MongoDB. Adds pipeline toggle to the debug server UI. |

@@ -33,15 +33,15 @@ MongoDB (commands + transitions collections)
 │   Shell Plugin   │     │        Recommendation Daemon         │
 │  (zsh/bash/fish) │────▶│                                      │
 │                  │◀────│  ┌──────────┐  ┌──────────────────┐  │
-│  Captures:       │     │  │ Embedder │  │  Pipeline Builder │  │
+│  Captures:       │     │  │ Embedder │  │  Pipeline Builder│  │
 │  - command text  │     │  │(MiniLM)  │  │  (7 signals)     │  │
 │  - cwd, repo     │     │  └────┬─────┘  └────────┬─────────┘  │
-│  - exit code     │     │       │                  │            │
-│  - session ID    │     └───────┼──────────────────┼────────────┘
-│  - timestamp     │             │                  │
-└──────────────────┘             ▼                  ▼
+│  - exit code     │     │       │                 │            │
+│  - session ID    │     └───────┼─────────────────┼────────────┘
+│  - timestamp     │             │                 │
+└──────────────────┘             ▼                 ▼
                         ┌─────────────────────────────────────┐
-                        │            MongoDB                   │
+                        │            MongoDB                  │
                         │                                     │
                         │  commands collection                │
                         │  ├─ Text Index ($text search)       │
@@ -49,8 +49,8 @@ MongoDB (commands + transitions collections)
                         │                                     │
                         │  transitions collection             │
                         │  └─ Unique compound index           │
-                        │     (repo, cwd, from_command,        │
-                        │      to_command)                     │
+                        │     (repo, cwd, from_command,       │
+                        │      to_command)                    │
                         └─────────────────────────────────────┘
 ```
 
@@ -75,15 +75,15 @@ Each document represents a single executed shell command:
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `command` | string | The full command text as entered by the user |
-| `cwd` | string | Working directory when the command was executed |
-| `repo` | string / null | Git repository root, or null if not in a repo |
-| `timestamp` | ISODate | When the command was executed |
-| `exit_code` | int32 | Exit code (0 = success) |
-| `session_id` | string | UUID identifying the shell session |
-| `embedding` | array of float | 384-dimensional sentence embedding (only with `neural-embeddings` feature) |
+| Field        | Type           | Description                                                                |
+| ------------ | -------------- | -------------------------------------------------------------------------- |
+| `command`    | string         | The full command text as entered by the user                               |
+| `cwd`        | string         | Working directory when the command was executed                            |
+| `repo`       | string / null  | Git repository root, or null if not in a repo                              |
+| `timestamp`  | ISODate        | When the command was executed                                              |
+| `exit_code`  | int32          | Exit code (0 = success)                                                    |
+| `session_id` | string         | UUID identifying the shell session                                         |
+| `embedding`  | array of float | 384-dimensional sentence embedding (only with `neural-embeddings` feature) |
 
 ### `transitions` Collection
 
@@ -100,13 +100,13 @@ Each document represents an observed command sequence (Markov chain transition),
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `repo` | string | Git repository where the transition was observed |
-| `cwd` | string | Working directory where the transition was observed |
-| `from_command` | string | The command that was executed first |
-| `to_command` | string | The command that followed |
-| `count` | int64 | Number of times this transition was observed |
+| Field          | Type   | Description                                         |
+| -------------- | ------ | --------------------------------------------------- |
+| `repo`         | string | Git repository where the transition was observed    |
+| `cwd`          | string | Working directory where the transition was observed |
+| `from_command` | string | The command that was executed first                 |
+| `to_command`   | string | The command that followed                           |
+| `count`        | int64  | Number of times this transition was observed        |
 
 Transitions are scoped to `(repo, cwd)` for directory-specific workflow patterns. The scoring engine queries all transitions for a `(repo, from_command)` pair and uses **Bayesian blending** to combine cwd-specific and repo-level probabilities: `α × P(cwd) + (1-α) × P(repo)` where `α = cwd_total / repo_total`. This means a new directory gracefully falls back to repo-level patterns, while an established directory uses its own specific data.
 
@@ -203,36 +203,38 @@ doc.insert("embedding", bson_embedding);
 db.commands.aggregate([
   // Stage 1: Approximate nearest neighbor search via vector index
   {
-    "$vectorSearch": {
-      "index": "embedding_index",
-      "path": "embedding",
-      "queryVector": [/* 384-dim query embedding */],
-      "numCandidates": 2000,
-      "limit": 200
-    }
+    $vectorSearch: {
+      index: "embedding_index",
+      path: "embedding",
+      queryVector: [
+        /* 384-dim query embedding */
+      ],
+      numCandidates: 2000,
+      limit: 200,
+    },
   },
   // Stage 2: Extract the cosine similarity score
   {
-    "$addFields": {
-      "embedding_similarity": { "$meta": "vectorSearchScore" }
-    }
+    $addFields: {
+      embedding_similarity: { $meta: "vectorSearchScore" },
+    },
   },
   // Stage 3: Limit to candidate pool
   {
-    "$limit": 200
-  }
-])
+    $limit: 200,
+  },
+]);
 ```
 
 The `vectorSearchScore` is a cosine similarity value between 0 and 1, where 1 means identical vectors. This score feeds into the multi-signal scoring pipeline as one of 7 signals.
 
 ### Example: Semantic Search
 
-| Query | Text Search Finds | Vector Search Finds |
-|-------|-------------------|---------------------|
-| "start containers" | (nothing) | `docker compose up -d` (similarity: 0.72) |
-| "compile the project" | (nothing) | `cargo build --release` (similarity: 0.68) |
-| "check git changes" | (nothing) | `git diff`, `git status` (similarity: 0.65, 0.63) |
+| Query                 | Text Search Finds | Vector Search Finds                               |
+| --------------------- | ----------------- | ------------------------------------------------- |
+| "start containers"    | (nothing)         | `docker compose up -d` (similarity: 0.72)         |
+| "compile the project" | (nothing)         | `cargo build --release` (similarity: 0.68)        |
+| "check git changes"   | (nothing)         | `git diff`, `git status` (similarity: 0.65, 0.63) |
 
 ---
 
@@ -242,15 +244,15 @@ The `vectorSearchScore` is a cosine similarity value between 0 and 1, where 1 me
 
 Given a search query and context (current repo, cwd, previous command), rank candidate commands by relevance. The engine uses **7 weighted signals** combined into a final score:
 
-| # | Signal | Weight | What it measures |
-|---|--------|--------|-----------------|
-| 1 | repo_match | 3.0 | Was this command run in the same git repo? |
-| 2 | cwd_match | 2.0 | Was it run in the same directory? |
-| 3 | recency | 1.5 | How recently was it run? (exponential decay) |
-| 4 | frequency | 1.0 | How often is it run? (normalized) |
-| 5 | fuzzy_match | 1.5 | How well does the query match the command text? |
-| 6 | markov | 2.5 | What usually follows the previous command? (collaborative filtering) |
-| 7 | embedding_similarity | 2.0 | Semantic similarity via Vector Search |
+| #   | Signal               | Weight | What it measures                                                     |
+| --- | -------------------- | ------ | -------------------------------------------------------------------- |
+| 1   | repo_match           | 3.0    | Was this command run in the same git repo?                           |
+| 2   | cwd_match            | 2.0    | Was it run in the same directory?                                    |
+| 3   | recency              | 1.5    | How recently was it run? (exponential decay)                         |
+| 4   | frequency            | 1.0    | How often is it run? (normalized)                                    |
+| 5   | fuzzy_match          | 1.5    | How well does the query match the command text?                      |
+| 6   | markov               | 2.5    | What usually follows the previous command? (collaborative filtering) |
+| 7   | embedding_similarity | 2.0    | Semantic similarity via Vector Search                                |
 
 ### Complete Aggregation Pipeline
 
@@ -446,9 +448,9 @@ The `total_transitions` denominator is pre-fetched with a small aggregation:
 
 ```javascript
 db.transitions.aggregate([
-  { "$match": { "repo": "my-project", "from_command": "git add ." } },
-  { "$group": { "_id": null, "total": { "$sum": "$count" } } }
-])
+  { $match: { repo: "my-project", from_command: "git add ." } },
+  { $group: { _id: null, total: { $sum: "$count" } } },
+]);
 // Result: { "total": 45 }
 ```
 
@@ -504,12 +506,12 @@ db.transitions.aggregate([
 
 Query: "git" | Repo: my-project | CWD: /projects/my-project | Previous command: `git add .`
 
-| Command | repo | cwd | recency | freq | fuzzy | markov | embed | **Total** |
-|---------|------|-----|---------|------|-------|--------|-------|-----------|
-| `git commit -m 'wip'` | 3.0 | 2.0 | 1.35 | 0.6 | 0.97 | 1.67 | 0.0 | **9.59** |
-| `git push` | 3.0 | 2.0 | 1.20 | 0.5 | 0.75 | 0.0 | 0.0 | **7.45** |
-| `git status` | 3.0 | 0.0 | 0.90 | 1.0 | 0.75 | 0.83 | 0.0 | **6.48** |
-| `git log --oneline -10` | 0.0 | 0.0 | 0.10 | 0.2 | 0.60 | 0.0 | 0.0 | **0.90** |
+| Command                 | repo | cwd | recency | freq | fuzzy | markov | embed | **Total** |
+| ----------------------- | ---- | --- | ------- | ---- | ----- | ------ | ----- | --------- |
+| `git commit -m 'wip'`   | 3.0  | 2.0 | 1.35    | 0.6  | 0.97  | 1.67   | 0.0   | **9.59**  |
+| `git push`              | 3.0  | 2.0 | 1.20    | 0.5  | 0.75  | 0.0    | 0.0   | **7.45**  |
+| `git status`            | 3.0  | 0.0 | 0.90    | 1.0  | 0.75  | 0.83   | 0.0   | **6.48**  |
+| `git log --oneline -10` | 0.0  | 0.0 | 0.10    | 0.2  | 0.60  | 0.0    | 0.0   | **0.90**  |
 
 The strongest contributors: **repo_match** (3.0) ensures project-relevant commands rank first, **markov** (collaborative filtering) boosts `git commit` because it frequently follows `git add .`, and **cwd_match** (2.0) differentiates commands from the same directory vs. other directories in the same repo.
 
@@ -535,15 +537,15 @@ If the same command appears in both pipelines, their scores are combined — the
 
 ## Summary of MongoDB Features Used
 
-| MongoDB Feature | Usage in command-rec |
-|----------------|---------------------|
-| **$vectorSearch** | Semantic similarity search — find commands by intent ("start containers" → `docker compose up`) |
-| **$text / Text Index** | Token-based text search for direct command matching |
-| **$lookup** | Cross-collection join for collaborative filtering (Markov chain transitions) |
-| **$group + $sum** | Frequency counting (how often each command was run) |
-| **$setWindowFields** | Frequency normalization across the candidate set |
-| **$exp** | Exponential decay for recency scoring |
-| **$split + $filter + $indexOfCP** | Word-level fuzzy text matching entirely in aggregation |
-| **$addFields** | Computing all scoring signals in a single pipeline pass |
-| **Upsert ($inc + $setOnInsert)** | Atomic transition count updates |
-| **Unique compound index** | Deduplication of transition records |
+| MongoDB Feature                   | Usage in command-rec                                                                            |
+| --------------------------------- | ----------------------------------------------------------------------------------------------- |
+| **$vectorSearch**                 | Semantic similarity search — find commands by intent ("start containers" → `docker compose up`) |
+| **$text / Text Index**            | Token-based text search for direct command matching                                             |
+| **$lookup**                       | Cross-collection join for collaborative filtering (Markov chain transitions)                    |
+| **$group + $sum**                 | Frequency counting (how often each command was run)                                             |
+| **$setWindowFields**              | Frequency normalization across the candidate set                                                |
+| **$exp**                          | Exponential decay for recency scoring                                                           |
+| **$split + $filter + $indexOfCP** | Word-level fuzzy text matching entirely in aggregation                                          |
+| **$addFields**                    | Computing all scoring signals in a single pipeline pass                                         |
+| **Upsert ($inc + $setOnInsert)**  | Atomic transition count updates                                                                 |
+| **Unique compound index**         | Deduplication of transition records                                                             |

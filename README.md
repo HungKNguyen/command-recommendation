@@ -15,6 +15,7 @@ SQLite or MongoDB
 ```
 
 Every command you run is captured with metadata (cwd, git repo, exit code, session). The daemon scores recommendations using configurable weighted signals (see `[scoring]` in config):
+
 - **Repo/directory matching** — commands from the same project rank higher
 - **Recency/frequency** — recent and frequently-used commands score higher
 - **Markov chains** — learns command sequences (e.g., `git pull` → `npm install`)
@@ -40,16 +41,19 @@ On first run with `neural-embeddings`, the daemon downloads the model weights (~
 ### 2. Install the shell plugin
 
 **zsh** — add to `~/.zshrc`:
+
 ```bash
 source /path/to/command-recommendation/plugins/command-rec.zsh
 ```
 
 **bash** — add to `~/.bashrc`:
+
 ```bash
 source /path/to/command-recommendation/plugins/command-rec.bash
 ```
 
 **fish** — copy to conf.d or add to `config.fish`:
+
 ```fish
 source /path/to/command-recommendation/plugins/command-rec.fish
 ```
@@ -158,6 +162,7 @@ If the config file doesn't exist, sensible defaults are used (SQLite backend, `c
 ### SQLite (default)
 
 Zero-setup, fully offline. Stores everything in a single file. Supports:
+
 - FTS5 full-text search
 - Heuristic scoring (repo, cwd, recency, frequency, fuzzy match)
 - Markov chain sequence prediction
@@ -166,6 +171,7 @@ Zero-setup, fully offline. Stores everything in a single file. Supports:
 ### MongoDB
 
 Everything SQLite offers, with MongoDB as the storage engine. Supports:
+
 - Text search via MongoDB text indexes
 - All the same heuristic scoring signals
 - `$vectorSearch` for semantic similarity (with `neural-embeddings` feature, requires MongoDB 8.2+)
@@ -231,6 +237,7 @@ Each mode can be independently enabled/disabled in the `[features]` config secti
 Press Ctrl-G (or your configured keybinding) to open a full-screen overlay. It immediately shows your most recent commands, re-ranked by the scoring engine for your current context (repo, directory, Markov chain). Type to filter with fuzzy matching.
 
 Each result shows:
+
 - Command text
 - Repository name (if different from current)
 - Relative timestamp (e.g., "2h ago")
@@ -252,6 +259,7 @@ command-rec demo --port 3000
 ```
 
 Open `http://localhost:3000` to get:
+
 - **Live search** — type a query, set repo/cwd/previous command context
 - **Score breakdown table** — see each signal's contribution per result, color-coded
 - **Weight sliders** — drag to re-rank results instantly (no DB round-trip)

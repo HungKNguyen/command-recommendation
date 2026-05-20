@@ -89,6 +89,7 @@ for c in vec_results {
 ### What the database provides to the scorer
 
 Each candidate comes with:
+
 - The full `Command` record (command text, cwd, repo, timestamp, exit_code, session_id)
 - `raw_scores` map — e.g., `{"fts5_rank": 0.8, "frequency": 3.0}` or `{"embedding_similarity": 0.92}`
 
@@ -176,6 +177,7 @@ A command you ran 5 minutes ago is probably more relevant than one from 3 months
 The math: `score = e^(-hours_ago × ln(2) / half_life)`
 
 With the default half-life of 24 hours:
+
 - Just now: ~1.0
 - 24 hours ago: ~0.5
 - 48 hours ago: ~0.25
@@ -271,7 +273,7 @@ fn fuzzy_match_score(query: &str, command: &str) -> f64 {
 
 ## Signal 6: Markov Chain (Command Sequence)
 
-**In English:** "Given the command I *just* ran, what do I usually run next — especially in this directory?"
+**In English:** "Given the command I _just_ ran, what do I usually run next — especially in this directory?"
 
 This is the "workflow memory." Every time you run command A followed by command B, the system records that transition scoped to `(repo, cwd)`. Over time, it builds probability tables per repository and per directory:
 
@@ -297,12 +299,14 @@ markov_score = α × (c / C) + (1 - α) × (r / R)
 ```
 
 Where:
+
 - `R` = total transitions from the previous command in this repo (all cwds)
 - `C` = total transitions from the previous command in this repo AND this cwd
 - `r` = transitions to this candidate across all cwds in the repo
 - `c` = transitions to this candidate from this specific cwd
 
 **How it behaves:**
+
 - **New directory** (C = 0): α = 0 → pure repo-level probability `r/R`
 - **Established directory** (C ≈ R): α ≈ 1 → mostly cwd-specific probability `c/C`
 - **Smooth transition** — no abrupt cutoffs as data accumulates
@@ -335,7 +339,7 @@ If there's no previous command (e.g., first command in a session, or the shell p
 
 ## Signal 7: Embedding Similarity
 
-**In English:** "Does this command *mean* something similar to what I typed, even if the words are different?"
+**In English:** "Does this command _mean_ something similar to what I typed, even if the words are different?"
 
 This is the only signal that requires the `neural-embeddings` feature flag. It uses a sentence-transformer model (all-MiniLM-L6-v2) to convert both the query and stored commands into 384-dimensional vectors, then measures cosine similarity.
 
@@ -365,28 +369,28 @@ Without the `neural-embeddings` feature, `embedding_similarity` is never in `raw
 
 A concrete example. You're in `/home/user/my-project` (a git repo), you just ran `git add .`, and you type "git" in the search overlay. A candidate `git commit -m "fix bug"` might score like this:
 
-| Signal | Raw Score | Weight | Contribution |
-|--------|-----------|--------|--------------|
-| repo_match | 1.0 (same repo) | 3.0 | 3.0 |
-| cwd_match | 1.0 (same dir) | 2.0 | 2.0 |
-| recency | 0.9 (ran 2h ago) | 1.5 | 1.35 |
-| frequency | 0.6 (ran often, but not the most) | 1.0 | 0.6 |
-| fuzzy_match | 0.65 ("git" is substring of "git commit -m ...") | 1.5 | 0.975 |
-| markov | 0.75 (usually follows `git add .`) | 2.5 | 1.875 |
-| embedding | 0.0 (not compiled with feature) | 2.0 | 0.0 |
-| **Total** | | | **9.8** |
+| Signal      | Raw Score                                        | Weight | Contribution |
+| ----------- | ------------------------------------------------ | ------ | ------------ |
+| repo_match  | 1.0 (same repo)                                  | 3.0    | 3.0          |
+| cwd_match   | 1.0 (same dir)                                   | 2.0    | 2.0          |
+| recency     | 0.9 (ran 2h ago)                                 | 1.5    | 1.35         |
+| frequency   | 0.6 (ran often, but not the most)                | 1.0    | 0.6          |
+| fuzzy_match | 0.65 ("git" is substring of "git commit -m ...") | 1.5    | 0.975        |
+| markov      | 0.75 (usually follows `git add .`)               | 2.5    | 1.875        |
+| embedding   | 0.0 (not compiled with feature)                  | 2.0    | 0.0          |
+| **Total**   |                                                  |        | **9.8**      |
 
 Meanwhile, `git log` from a different repo 3 weeks ago might score:
 
-| Signal | Raw Score | Weight | Contribution |
-|--------|-----------|--------|--------------|
-| repo_match | 0.0 | 3.0 | 0.0 |
-| cwd_match | 0.0 | 2.0 | 0.0 |
-| recency | 0.05 | 1.5 | 0.075 |
-| frequency | 0.1 | 1.0 | 0.1 |
-| fuzzy_match | 0.58 | 1.5 | 0.87 |
-| markov | 0.0 | 2.5 | 0.0 |
-| **Total** | | | **1.045** |
+| Signal      | Raw Score | Weight | Contribution |
+| ----------- | --------- | ------ | ------------ |
+| repo_match  | 0.0       | 3.0    | 0.0          |
+| cwd_match   | 0.0       | 2.0    | 0.0          |
+| recency     | 0.05      | 1.5    | 0.075        |
+| frequency   | 0.1       | 1.0    | 0.1          |
+| fuzzy_match | 0.58      | 1.5    | 0.87         |
+| markov      | 0.0       | 2.5    | 0.0          |
+| **Total**   |           |        | **1.045**    |
 
 `git commit` wins by a mile. The strongest contributors: it's from the same repo (3.0), same directory (2.0), and it's what usually comes after `git add .` (1.875).
 
