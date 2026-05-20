@@ -1,3 +1,6 @@
+#[cfg(feature = "mongo-pipeline")]
+pub mod pipeline;
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};

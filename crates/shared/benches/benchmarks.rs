@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::Utc;
 use command_rec_shared::config::ScoringWeights;
 use command_rec_shared::scoring::{fuzzy_match_score, score_candidates, ScoringContext};
-use command_rec_shared::sqlite_store::SqliteStore;
+use command_rec_shared::SqliteStore;
 use command_rec_shared::storage::HistoryStore;
 use command_rec_shared::types::{Command, CommandCandidate, SearchQuery};
 
@@ -470,7 +470,7 @@ fn bench_mongodb(c: &mut Criterion) {
 
     // Seed the read database with exactly 5000 commands
     let read_store = rt.block_on(async {
-        use command_rec_shared::mongodb_store::MongoDbStore;
+        use command_rec_shared::MongoDbStore;
         client.database(db_read).drop().await.ok();
         MongoDbStore::connect(&conn_string, db_read, None)
             .await
@@ -484,7 +484,7 @@ fn bench_mongodb(c: &mut Criterion) {
 
     // Seed a separate write database for save/transition benchmarks
     let write_store = rt.block_on(async {
-        use command_rec_shared::mongodb_store::MongoDbStore;
+        use command_rec_shared::MongoDbStore;
         client.database(db_write).drop().await.ok();
         MongoDbStore::connect(&conn_string, db_write, None)
             .await
@@ -585,8 +585,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
 
 #[cfg(feature = "mongo-pipeline")]
 fn bench_mongo_pipeline(c: &mut Criterion) {
-    use command_rec_shared::mongodb_store::pipeline::PipelineContext;
-    use command_rec_shared::mongodb_store::MongoDbStore;
+    use command_rec_shared::{MongoDbStore, PipelineContext};
 
     let conn_string = match std::env::var("BENCH_MONGODB") {
         Ok(s) if !s.is_empty() => s,

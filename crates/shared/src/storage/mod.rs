@@ -1,3 +1,6 @@
+pub mod mongodb;
+pub mod sqlite;
+
 use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 use async_trait::async_trait;
 use std::collections::HashSet;

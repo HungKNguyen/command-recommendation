@@ -331,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_import_commands_basic() {
-        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+        let store = crate::storage::sqlite::SqliteStore::open_in_memory().unwrap();
         let entries = vec![
             ("echo hello".to_string(), Some(Utc::now())),
             ("git status".to_string(), None),
@@ -346,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn test_import_commands_dedup() {
         let ts = Utc::now();
-        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+        let store = crate::storage::sqlite::SqliteStore::open_in_memory().unwrap();
         let mut dedup = HashSet::new();
         dedup.insert(("echo hello".to_string(), ts.to_rfc3339()));
 
@@ -361,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_dedup_set_returns_imported_commands() {
-        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+        let store = crate::storage::sqlite::SqliteStore::open_in_memory().unwrap();
 
         // Import some commands (empty cwd)
         let ts = Utc::now();
@@ -381,7 +381,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reimport_is_idempotent() {
-        let store = crate::sqlite_store::SqliteStore::open_in_memory().unwrap();
+        let store = crate::storage::sqlite::SqliteStore::open_in_memory().unwrap();
         let ts = Utc::now();
 
         let entries = vec![

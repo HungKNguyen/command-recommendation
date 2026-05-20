@@ -1,18 +1,13 @@
-use std::collections::HashMap;
+mod daemon;
+mod demo_server;
+mod handler;
+
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use command_rec_shared::{BackendChoice, Command, Config, IpcRequest, IpcResponse, ImportResult, Recommendation, ScoringContext, SearchQuery, ShellType, score_candidates, transitions_to_map, validate_session_id};
+use command_rec_shared::{BackendChoice, Config, IpcRequest, IpcResponse, ShellType};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
-use tokio::signal;
-use tokio::sync::Mutex;
-use tracing_subscriber::EnvFilter;
-
-/// Tracks the previous command per session for Markov transition recording.
-type SessionTracker = Arc<Mutex<HashMap<String, String>>>;
 
 #[derive(Parser)]
 #[command(name = "command-rec", about = "Terminal workflow recommendation engine")]
@@ -28,8 +23,6 @@ enum ShellArg {
     Fish,
     Auto,
 }
-
-mod demo_server;
 
 #[derive(Subcommand)]
 enum Commands {
@@ -53,7 +46,7 @@ enum Commands {
     },
 }
 
-fn pid_file_path(config: &Config) -> PathBuf {
+pub(crate) fn pid_file_path(config: &Config) -> PathBuf {
     config
         .socket_path
         .parent()
@@ -74,7 +67,7 @@ fn write_pid(pid_path: &Path, pid: u32) -> std::io::Result<()> {
     std::fs::write(pid_path, pid.to_string())
 }
 
-fn remove_pid(pid_path: &Path) {
+pub(crate) fn remove_pid(pid_path: &Path) {
     let _ = std::fs::remove_file(pid_path);
 }
 
@@ -125,7 +118,7 @@ fn handle_start(config: &Config) {
             }
 
             let config = config.clone();
-            run_daemon(config);
+            daemon::run_daemon(config);
         }
         Err(e) => {
             eprintln!("Failed to fork: {e}");
@@ -233,411 +226,10 @@ async fn query_daemon_status(
     }
 }
 
-fn run_daemon(config: Config) {
-    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
-    rt.block_on(async_daemon(config));
-}
-
-async fn async_daemon(config: Config) {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
-    tracing::info!(?config, "Starting daemon");
-
-    let socket_path = &config.socket_path;
-
-    // Initialize embedder before anything else (model load takes 1-3s)
-    #[cfg(feature = "neural-embeddings")]
-    let embedder: Option<std::sync::Arc<dyn command_rec_shared::Embedder>> = {
-        tracing::info!("Initializing neural sentence embedder...");
-        match command_rec_shared::SentenceEmbedder::new() {
-            Ok(e) => {
-                tracing::info!("Neural embedder ready (384-dim)");
-                Some(std::sync::Arc::new(e))
-            }
-            Err(e) => {
-                tracing::warn!("Failed to initialize neural embedder, running without embeddings: {e}");
-                None
-            }
-        }
-    };
-    #[cfg(not(feature = "neural-embeddings"))]
-    let embedder: Option<std::sync::Arc<dyn command_rec_shared::Embedder>> = None;
-
-    // Create the backend store
-    let store: Arc<dyn command_rec_shared::HistoryStore> = match config.backend {
-        BackendChoice::Sqlite => {
-            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, embedder.clone()) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    tracing::error!("Failed to open SQLite store: {e}");
-                    return;
-                }
-            }
-        }
-        BackendChoice::Mongodb => {
-            let conn_str = config
-                .mongodb_connection_string
-                .as_deref()
-                .unwrap_or("mongodb://localhost:27017");
-            match command_rec_shared::MongoDbStore::connect(conn_str, &config.mongodb_database_name, embedder.clone()).await {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    tracing::error!("Failed to connect to MongoDB: {e}");
-                    return;
-                }
-            }
-        }
-    };
-    let backend_name = match config.backend {
-        BackendChoice::Sqlite => "sqlite".to_string(),
-        BackendChoice::Mongodb => "mongodb".to_string(),
-    };
-    let session_tracker: SessionTracker = Arc::new(Mutex::new(HashMap::new()));
-
-    // Bind socket only after embedder + store are ready
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    if let Some(parent) = socket_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::error!("Failed to create socket directory: {e}");
-            return;
-        }
-    }
-    let listener = match UnixListener::bind(socket_path) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("Failed to bind UNIX socket at {}: {e}", socket_path.display());
-            return;
-        }
-    };
-    tracing::info!("Listening on {}", socket_path.display());
-
-    // Spawn background prune task if retention is configured
-    let retention = config.retention.clone();
-    if retention.prune_interval_hours > 0 && (retention.max_commands > 0 || retention.max_age_days > 0) {
-        let prune_store = store.clone();
-        tokio::spawn(async move {
-            // Run once immediately at startup to catch up
-            match prune_store.prune_commands(retention.max_commands, retention.max_age_days).await {
-                Ok(0) => {},
-                Ok(n) => tracing::info!("Startup prune: removed {n} old commands"),
-                Err(e) => tracing::warn!("Startup prune failed: {e}"),
-            }
-
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                retention.prune_interval_hours * 3600,
-            ));
-            interval.tick().await; // skip the immediate first tick (already ran above)
-            loop {
-                interval.tick().await;
-                match prune_store.prune_commands(retention.max_commands, retention.max_age_days).await {
-                    Ok(0) => {},
-                    Ok(n) => tracing::info!("Pruned {n} old commands"),
-                    Err(e) => tracing::warn!("Prune failed: {e}"),
-                }
-            }
-        });
-    }
-
-    loop {
-        tokio::select! {
-            accept_result = listener.accept() => {
-                match accept_result {
-                    Ok((stream, _addr)) => {
-                        let store = store.clone();
-                        let backend_name = backend_name.clone();
-                        let session_tracker = session_tracker.clone();
-                        let scoring_weights = config.scoring.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, store, &backend_name, session_tracker, scoring_weights).await;
-                        });
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to accept connection: {e}");
-                    }
-                }
-            }
-            _ = shutdown_signal() => {
-                tracing::info!("Shutdown signal received, cleaning up");
-                break;
-            }
-        }
-    }
-
-    // Graceful shutdown: remove socket file
-    let _ = std::fs::remove_file(socket_path);
-    // Remove PID file
-    let pid_path = pid_file_path(&config);
-    remove_pid(&pid_path);
-    tracing::info!("Daemon shut down gracefully");
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = signal::ctrl_c();
-    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-        .expect("failed to install SIGTERM handler");
-
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = sigterm.recv() => {}
-    }
-}
-
-async fn handle_connection(
-    stream: tokio::net::UnixStream,
-    store: Arc<dyn command_rec_shared::HistoryStore>,
-    backend_name: &str,
-    session_tracker: SessionTracker,
-    scoring_weights: command_rec_shared::ScoringWeights,
-) {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            buf_reader.read_line(&mut line),
-        )
-        .await
-        {
-            Ok(Ok(0)) => break, // Connection closed
-            Ok(Ok(_)) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-                    Ok(request) => {
-                        process_request(request, &store, backend_name, &session_tracker, &scoring_weights).await
-                    }
-                    Err(e) => IpcResponse::Error {
-                        message: format!("malformed request: {e}"),
-                    },
-                };
-
-                let mut resp_json = match serde_json::to_string(&response) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        tracing::error!("Failed to serialize response: {e}");
-                        break;
-                    }
-                };
-                resp_json.push('\n');
-
-                if writer.write_all(resp_json.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::debug!("Connection read error: {e}");
-                break;
-            }
-            Err(_) => {
-                tracing::debug!("Connection timed out after 30s of inactivity");
-                break;
-            }
-        }
-    }
-}
-
-async fn process_request(
-    request: IpcRequest,
-    store: &Arc<dyn command_rec_shared::HistoryStore>,
-    backend_name: &str,
-    session_tracker: &SessionTracker,
-    scoring_weights: &command_rec_shared::ScoringWeights,
-) -> IpcResponse {
-    match request {
-        IpcRequest::Status(_) => {
-            let command_count = match store.count_commands().await {
-                Ok(count) => count,
-                Err(e) => {
-                    tracing::warn!("Failed to count commands: {e}");
-                    0
-                }
-            };
-            IpcResponse::StatusResponse(command_rec_shared::StatusResponse {
-                running: true,
-                backend: backend_name.to_string(),
-                command_count,
-            })
-        }
-        IpcRequest::CaptureCommand(capture) => {
-            handle_capture_command(capture, store, session_tracker).await
-        }
-        IpcRequest::SearchRequest(req) => handle_search_request(req, store, scoring_weights).await,
-        IpcRequest::PredictNext(req) => handle_predict_next(req, store).await,
-    }
-}
-
-async fn handle_capture_command(
-    capture: command_rec_shared::CaptureCommand,
-    store: &Arc<dyn command_rec_shared::HistoryStore>,
-    session_tracker: &SessionTracker,
-) -> IpcResponse {
-    // Validate session ID
-    if let Err(e) = validate_session_id(&capture.session_id) {
-        tracing::warn!("Invalid session ID in CaptureCommand: {e}");
-        return IpcResponse::Error {
-            message: format!("invalid session_id: {e}"),
-        };
-    }
-
-    // Convert IPC CaptureCommand to storage Command
-    let command = Command {
-        command: capture.command.clone(),
-        cwd: capture.cwd.clone(),
-        repo: capture.repo.clone(),
-        timestamp: capture.timestamp,
-        exit_code: capture.exit_code,
-        session_id: capture.session_id.clone(),
-    };
-
-    // Save the command to the store
-    if let Err(e) = store.save_command(&command).await {
-        tracing::error!("Failed to save command: {e}");
-        return IpcResponse::Error {
-            message: format!("failed to save command: {e}"),
-        };
-    }
-
-    // Record transition from previous command in this session
-    let mut tracker = session_tracker.lock().await;
-    if let Some(prev_command) = tracker.get(&capture.session_id) {
-        // Use repo or empty string for transition tracking
-        let repo = capture.repo.as_deref().unwrap_or("");
-        if let Err(e) = store
-            .record_transition(repo, prev_command, &capture.command)
-            .await
-        {
-            tracing::warn!("Failed to record transition: {e}");
-            // Non-fatal: still ack the command capture
-        }
-    }
-
-    // Update the tracker with the current command
-    tracker.insert(capture.session_id.clone(), capture.command.clone());
-
-    IpcResponse::Ack
-}
-
-async fn handle_search_request(
-    req: command_rec_shared::SearchRequest,
-    store: &Arc<dyn command_rec_shared::HistoryStore>,
-    scoring_weights: &command_rec_shared::ScoringWeights,
-) -> IpcResponse {
-    let query_text = req.query.clone();
-    let current_repo = req.repo.clone();
-    let current_cwd = req.cwd.clone().unwrap_or_default();
-    let previous_command = req.previous_command.clone();
-
-    let query = SearchQuery {
-        query: req.query,
-        repo_filter: req.repo,
-        cwd_filter: req.cwd,
-        previous_command: previous_command.clone(),
-        limit: req.limit,
-        candidate_pool_size: scoring_weights.candidate_pool_size,
-    };
-
-    // Look up Markov transitions if previous_command is provided
-    let markov_transitions = if let Some(ref prev_cmd) = previous_command {
-        let repo = current_repo.as_deref().unwrap_or("");
-        match store.get_transitions(repo, prev_cmd).await {
-            Ok(transitions) => transitions_to_map(&transitions),
-            Err(e) => {
-                tracing::warn!("Failed to get Markov transitions: {e}");
-                std::collections::HashMap::new()
-            }
-        }
-    } else {
-        std::collections::HashMap::new()
-    };
-
-    match store.search_commands(&query).await {
-        Ok(candidates) => {
-            let context = ScoringContext {
-                current_repo,
-                current_cwd,
-                query: query_text,
-                now: chrono::Utc::now(),
-                markov_transitions,
-                weights: scoring_weights.clone(),
-            };
-            let mut recommendations = score_candidates(candidates, &context);
-            recommendations.truncate(query.limit);
-            IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
-        }
-        Err(e) => {
-            tracing::error!("Search failed: {e}");
-            IpcResponse::Error {
-                message: format!("search failed: {e}"),
-            }
-        }
-    }
-}
-
-/// Returns the top 3 most likely next commands based on Markov transition
-/// probabilities. Unlike search, this uses raw transition counts and does
-/// not apply configurable scoring weights.
-async fn handle_predict_next(
-    req: command_rec_shared::PredictNext,
-    store: &Arc<dyn command_rec_shared::HistoryStore>,
-) -> IpcResponse {
-    let repo = req.repo.as_deref().unwrap_or("");
-
-    match store.get_transitions(repo, &req.previous_command).await {
-        Ok(transitions) => {
-            // Convert transitions to recommendations, scored by transition count
-            let total_count: u64 = transitions.iter().map(|t| t.count).sum();
-            let mut recommendations: Vec<Recommendation> = transitions
-                .into_iter()
-                .map(|t| {
-                    let score = if total_count > 0 {
-                        t.count as f64 / total_count as f64
-                    } else {
-                        0.0
-                    };
-                    Recommendation {
-                        command: t.to_command,
-                        score,
-                        score_breakdown: std::collections::HashMap::from([(
-                            "markov".to_string(),
-                            score,
-                        )]),
-                        repo: None,
-                        timestamp: None,
-                    }
-                })
-                .collect();
-
-            // Sort by score descending and limit to top 3
-            recommendations.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            recommendations.truncate(3);
-
-            IpcResponse::PredictNextResponse(command_rec_shared::PredictNextResponse {
-                recommendations,
-            })
-        }
-        Err(e) => {
-            tracing::error!("Predict next failed: {e}");
-            IpcResponse::Error {
-                message: format!("predict next failed: {e}"),
-            }
-        }
-    }
-}
-
 fn handle_import(config: &Config, shell_arg: ShellArg) {
     use command_rec_shared::{
         build_dedup_set, detect_history_files, import_commands, parse_bash_history,
-        parse_fish_history, parse_zsh_history,
+        parse_fish_history, parse_zsh_history, ImportResult,
     };
     use std::fs::File;
 
@@ -795,13 +387,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::handle_connection;
+    use crate::handler::SessionTracker;
     use command_rec_shared::{
         CaptureCommand, IpcRequest, IpcResponse, PredictNext, SearchRequest, Status,
         generate_session_id,
     };
     use chrono::Utc;
+    use std::collections::HashMap;
     use std::io::Write as _;
+    use std::sync::Arc;
     use tempfile::NamedTempFile;
+    use tokio::net::UnixListener;
+    use tokio::sync::Mutex;
 
     fn new_session_tracker() -> SessionTracker {
         Arc::new(Mutex::new(HashMap::new()))

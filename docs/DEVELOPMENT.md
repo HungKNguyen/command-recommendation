@@ -272,24 +272,32 @@ command-recommendation/
 │   ├── shared/                         # Core library
 │   │   ├── Cargo.toml
 │   │   ├── src/
-│   │   │   ├── lib.rs                  # Public exports
+│   │   │   ├── lib.rs                  # Public exports (re-exports from all sub-modules)
 │   │   │   ├── config.rs               # TOML config parsing, ScoringWeights
 │   │   │   ├── types.rs                # Command, SearchQuery, Recommendation, CommandCandidate
-│   │   │   ├── storage.rs              # HistoryStore trait, StorageError
-│   │   │   ├── sqlite_store.rs         # SQLite backend (FTS5 + sqlite-vec)
-│   │   │   ├── mongodb_store.rs        # MongoDB backend ($text + $vectorSearch + pipeline scoring)
-│   │   │   ├── scoring.rs              # 7-signal scoring engine (Rust)
-│   │   │   ├── embedder.rs             # Embedder trait + SentenceEmbedder (candle)
 │   │   │   ├── ipc.rs                  # IPC message types (JSON protocol)
+│   │   │   ├── session.rs              # Session ID generation
+│   │   │   ├── embedder.rs             # Embedder trait + SentenceEmbedder (candle)
 │   │   │   ├── import.rs               # Shell history import (zsh/bash/fish)
-│   │   │   └── session.rs              # Session ID generation
+│   │   │   │
+│   │   │   ├── storage/                # Storage backends
+│   │   │   │   ├── mod.rs              # HistoryStore trait, StorageError, Transition
+│   │   │   │   ├── sqlite.rs           # SQLite backend (FTS5 + sqlite-vec)
+│   │   │   │   └── mongodb.rs          # MongoDB backend ($text + $vectorSearch)
+│   │   │   │
+│   │   │   └── scoring/                # Scoring strategies
+│   │   │       ├── mod.rs              # 7-signal Rust scoring engine
+│   │   │       └── pipeline.rs         # MongoDB aggregation pipeline scoring (mongo-pipeline feature)
+│   │   │
 │   │   └── benches/
 │   │       └── benchmarks.rs           # Criterion benchmarks (SQLite, MongoDB, pipeline, embeddings)
 │   │
 │   └── daemon/                         # CLI binary + servers
 │       ├── Cargo.toml
 │       └── src/
-│           ├── main.rs                 # CLI (start/stop/status/import/demo) + daemon socket server
+│           ├── main.rs                 # CLI parsing (start/stop/status/import/demo) + lifecycle
+│           ├── daemon.rs               # Socket server, connection handling, prune task
+│           ├── handler.rs              # IPC request handlers (search, capture, predict)
 │           ├── demo_server.rs          # axum HTTP debug server
 │           └── demo.html               # Embedded frontend (vanilla HTML/CSS/JS)
 │

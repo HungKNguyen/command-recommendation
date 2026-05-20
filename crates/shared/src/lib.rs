@@ -4,10 +4,8 @@ pub mod config;
 pub mod embedder;
 pub mod import;
 pub mod ipc;
-pub mod mongodb_store;
 pub mod scoring;
 pub mod session;
-pub mod sqlite_store;
 pub mod storage;
 pub mod types;
 
@@ -19,12 +17,12 @@ pub use ipc::{
     CaptureCommand, IpcRequest, IpcResponse, PredictNext, PredictNextResponse, SearchRequest,
     SearchResponse, Status, StatusResponse,
 };
-pub use mongodb_store::MongoDbStore;
+pub use storage::mongodb::MongoDbStore;
 #[cfg(feature = "mongo-pipeline")]
-pub use mongodb_store::{PipelineContext, PipelineScoredResult};
+pub use scoring::pipeline::{PipelineContext, PipelineScoredResult};
 pub use scoring::{score_candidates, transitions_to_map, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};
-pub use sqlite_store::SqliteStore;
+pub use storage::sqlite::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};
 pub use types::{Command, CommandCandidate, Recommendation, SearchDebugInfo, SearchQuery};
 
