@@ -54,7 +54,10 @@ source /path/to/command-recommendation/plugins/command-rec.bash
 source /path/to/command-recommendation/plugins/command-rec.fish
 ```
 
-The plugins need one of these for UNIX socket communication: `socat` (recommended), `zsh/net/socket` (zsh only), `perl`, or `python3`. For the search overlay, `python3` is preferred (with `perl` as fallback).
+The plugins need one of these for UNIX socket communication: `socat` (recommended), `zsh/net/socket` (zsh only), or `perl` (universal fallback). Install socat for best performance:
+
+    brew install socat        # macOS
+    sudo apt install socat    # Debian/Ubuntu
 
 ### 3. Start the daemon
 

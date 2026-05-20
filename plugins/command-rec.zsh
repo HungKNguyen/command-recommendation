@@ -236,54 +236,34 @@ _command_rec_query() {
 _command_rec_parse_search_response() {
     local response="$1"
 
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c '
-import json, sys
-from datetime import datetime, timezone
-try:
-    data = json.loads(sys.argv[1])
-    if data.get("type") != "SearchResponse":
-        sys.exit(0)
-    now = datetime.now(timezone.utc)
-    for rec in data.get("recommendations", []):
-        cmd = rec.get("command", "")
-        score = rec.get("score", 0)
-        repo = rec.get("repo") or ""
-        ts = rec.get("timestamp") or ""
-        rel = ""
-        if ts:
-            try:
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                secs = int((now - dt).total_seconds())
-                if secs < 0:
-                    rel = "just now"
-                elif secs < 60:
-                    rel = "just now"
-                elif secs < 3600:
-                    rel = str(secs // 60) + "m ago"
-                elif secs < 86400:
-                    rel = str(secs // 3600) + "h ago"
-                else:
-                    rel = str(secs // 86400) + "d ago"
-            except Exception:
-                pass
-        print(cmd + "\t" + str(round(score, 1)) + "\t" + repo + "\t" + rel)
-except Exception:
-    pass
-' "$response" 2>/dev/null
-        return $?
-    fi
-
     if command -v perl >/dev/null 2>&1; then
         perl -e '
             use JSON::PP;
+            use Time::Piece;
             eval {
                 my $data = decode_json($ARGV[0]);
                 return unless ($data->{type} // "") eq "SearchResponse";
+                my $now = time();
                 for my $rec (@{$data->{recommendations} // []}) {
                     my $cmd = $rec->{command} // "";
                     my $score = sprintf("%.1f", $rec->{score} // 0);
-                    print "$cmd\t$score\t\t\n";
+                    my $repo = $rec->{repo} // "";
+                    my $ts = $rec->{timestamp} // "";
+                    my $rel = "";
+                    if ($ts) {
+                        eval {
+                            $ts =~ s/\.\d+//;
+                            $ts =~ s/Z$//;
+                            $ts =~ s/[+-]\d{2}:\d{2}$//;
+                            my $dt = Time::Piece->strptime($ts, "%Y-%m-%dT%H:%M:%S");
+                            my $secs = $now - $dt->epoch;
+                            if ($secs < 60) { $rel = "just now"; }
+                            elsif ($secs < 3600) { $rel = int($secs / 60) . "m ago"; }
+                            elsif ($secs < 86400) { $rel = int($secs / 3600) . "h ago"; }
+                            else { $rel = int($secs / 86400) . "d ago"; }
+                        };
+                    }
+                    print "$cmd\t$score\t$repo\t$rel\n";
                 }
             };
         ' "$response" 2>/dev/null
