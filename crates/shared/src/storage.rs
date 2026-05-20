@@ -1,4 +1,4 @@
-use crate::types::{Command, CommandCandidate, SearchQuery};
+use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 use async_trait::async_trait;
 use std::collections::HashSet;
 use thiserror::Error;
@@ -65,4 +65,20 @@ pub trait HistoryStore: Send + Sync {
     /// - `max_age_days`: delete commands older than this (0 = unlimited)
     /// Returns the number of deleted records.
     async fn prune_commands(&self, max_commands: u64, max_age_days: u64) -> Result<u64, StorageError>;
+
+    /// Search with debug info — returns candidates plus metadata about the
+    /// query that was sent to the database. Used by the demo/debug UI.
+    /// Default implementation delegates to `search_commands()` with minimal debug info.
+    async fn search_commands_debug(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
+        let candidates = self.search_commands(query).await?;
+        let info = SearchDebugInfo {
+            backend: "unknown".to_string(),
+            raw_query: String::new(),
+            candidates_found: candidates.len(),
+        };
+        Ok((candidates, info))
+    }
 }

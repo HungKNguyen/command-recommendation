@@ -1,0 +1,492 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, Json};
+use axum::routing::get;
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use command_rec_shared::{
+    score_candidates, transitions_to_map, BackendChoice, CommandCandidate, Config, HistoryStore,
+    MongoDbStore, ScoringContext, ScoringWeights, SearchDebugInfo, SearchQuery, SqliteStore,
+};
+
+struct AppState {
+    store: Arc<dyn HistoryStore>,
+    config: Config,
+    /// Cached candidates from the last search (for instant re-scoring).
+    last_candidates: Mutex<Option<CachedSearch>>,
+    /// Separate reference to MongoDB store for pipeline scoring (only set when backend is MongoDB).
+    #[cfg(feature = "mongo-pipeline")]
+    mongo_store: Option<Arc<MongoDbStore>>,
+}
+
+struct CachedSearch {
+    candidates: Vec<CommandCandidate>,
+    markov_transitions: HashMap<String, u64>,
+    query_text: String,
+    current_repo: Option<String>,
+    current_cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchParams {
+    #[serde(default)]
+    q: String,
+    repo: Option<String>,
+    cwd: Option<String>,
+    previous_command: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    10
+}
+
+#[derive(Debug, Deserialize)]
+struct RescoreParams {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    repo_weight: Option<f64>,
+    cwd_weight: Option<f64>,
+    recency_weight: Option<f64>,
+    frequency_weight: Option<f64>,
+    fuzzy_match_weight: Option<f64>,
+    markov_weight: Option<f64>,
+    embedding_weight: Option<f64>,
+    recency_half_life_hours: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    query: QueryInfo,
+    db_query: SearchDebugInfo,
+    raw_candidates: Vec<RawCandidateInfo>,
+    scored_results: Vec<ScoredResult>,
+    weights_used: WeightsInfo,
+    timing_ms: f64,
+}
+
+#[derive(Serialize)]
+struct QueryInfo {
+    text: String,
+    repo: Option<String>,
+    cwd: Option<String>,
+    previous_command: Option<String>,
+    limit: usize,
+    candidate_pool_size: usize,
+}
+
+#[derive(Serialize)]
+struct RawCandidateInfo {
+    command: String,
+    repo: Option<String>,
+    cwd: String,
+    timestamp: String,
+    raw_scores: HashMap<String, f64>,
+}
+
+#[derive(Serialize)]
+struct ScoredResult {
+    rank: usize,
+    command: String,
+    total_score: f64,
+    breakdown: HashMap<String, f64>,
+    repo: Option<String>,
+    timestamp: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct WeightsInfo {
+    repo_weight: f64,
+    cwd_weight: f64,
+    recency_weight: f64,
+    frequency_weight: f64,
+    fuzzy_match_weight: f64,
+    markov_weight: f64,
+    embedding_weight: f64,
+    recency_half_life_hours: f64,
+}
+
+impl From<&ScoringWeights> for WeightsInfo {
+    fn from(w: &ScoringWeights) -> Self {
+        Self {
+            repo_weight: w.repo_weight,
+            cwd_weight: w.cwd_weight,
+            recency_weight: w.recency_weight,
+            frequency_weight: w.frequency_weight,
+            fuzzy_match_weight: w.fuzzy_match_weight,
+            markov_weight: w.markov_weight,
+            embedding_weight: w.embedding_weight,
+            recency_half_life_hours: w.recency_half_life_hours,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    backend: String,
+    command_count: u64,
+    pipeline_available: bool,
+}
+
+#[derive(Serialize)]
+struct RescoreResponse {
+    scored_results: Vec<ScoredResult>,
+    weights_used: WeightsInfo,
+    timing_ms: f64,
+}
+
+fn score_and_format(
+    candidates: Vec<CommandCandidate>,
+    context: &ScoringContext,
+    limit: usize,
+) -> Vec<ScoredResult> {
+    let mut recs = score_candidates(candidates, context);
+    recs.truncate(limit);
+    recs.into_iter()
+        .enumerate()
+        .map(|(i, r)| ScoredResult {
+            rank: i + 1,
+            command: r.command,
+            total_score: r.score,
+            breakdown: r.score_breakdown,
+            repo: r.repo,
+            timestamp: r.timestamp,
+        })
+        .collect()
+}
+
+async fn handle_search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchParams>,
+) -> Result<Json<SearchResponse>, StatusCode> {
+    let start = Instant::now();
+
+    let cwd = params.cwd.clone().unwrap_or_default();
+    let repo = params.repo.clone();
+
+    let query = SearchQuery {
+        query: params.q.clone(),
+        repo_filter: repo.clone(),
+        cwd_filter: params.cwd.clone(),
+        previous_command: params.previous_command.clone(),
+        limit: params.limit,
+        candidate_pool_size: state.config.scoring.candidate_pool_size,
+    };
+
+    let (candidates, debug_info) = state
+        .store
+        .search_commands_debug(&query)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Fetch Markov transitions
+    let markov_transitions = if let Some(ref prev_cmd) = params.previous_command {
+        let r = repo.as_deref().unwrap_or("");
+        state
+            .store
+            .get_transitions(r, prev_cmd)
+            .await
+            .map(|t| transitions_to_map(&t))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let weights = state.config.scoring.clone();
+    let context = ScoringContext {
+        current_repo: repo.clone(),
+        current_cwd: cwd.clone(),
+        query: params.q.clone(),
+        now: chrono::Utc::now(),
+        markov_transitions: markov_transitions.clone(),
+        weights: weights.clone(),
+    };
+
+    let raw_candidates: Vec<RawCandidateInfo> = candidates
+        .iter()
+        .map(|c| RawCandidateInfo {
+            command: c.command.command.clone(),
+            repo: c.command.repo.clone(),
+            cwd: c.command.cwd.clone(),
+            timestamp: c.command.timestamp.to_rfc3339(),
+            raw_scores: c.raw_scores.clone(),
+        })
+        .collect();
+
+    let scored_results = score_and_format(candidates.clone(), &context, params.limit);
+
+    // Cache for rescore
+    *state.last_candidates.lock().await = Some(CachedSearch {
+        candidates,
+        markov_transitions,
+        query_text: params.q.clone(),
+        current_repo: repo.clone(),
+        current_cwd: cwd.clone(),
+    });
+
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(Json(SearchResponse {
+        query: QueryInfo {
+            text: params.q,
+            repo,
+            cwd: params.cwd,
+            previous_command: params.previous_command,
+            limit: params.limit,
+            candidate_pool_size: state.config.scoring.candidate_pool_size,
+        },
+        db_query: debug_info,
+        raw_candidates,
+        scored_results,
+        weights_used: WeightsInfo::from(&weights),
+        timing_ms: (elapsed * 100.0).round() / 100.0,
+    }))
+}
+
+async fn handle_rescore(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<RescoreParams>,
+) -> Result<Json<RescoreResponse>, StatusCode> {
+    let start = Instant::now();
+
+    let cached = state.last_candidates.lock().await;
+    let cached = cached.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+
+    let mut weights = state.config.scoring.clone();
+    if let Some(v) = params.repo_weight {
+        weights.repo_weight = v;
+    }
+    if let Some(v) = params.cwd_weight {
+        weights.cwd_weight = v;
+    }
+    if let Some(v) = params.recency_weight {
+        weights.recency_weight = v;
+    }
+    if let Some(v) = params.frequency_weight {
+        weights.frequency_weight = v;
+    }
+    if let Some(v) = params.fuzzy_match_weight {
+        weights.fuzzy_match_weight = v;
+    }
+    if let Some(v) = params.markov_weight {
+        weights.markov_weight = v;
+    }
+    if let Some(v) = params.embedding_weight {
+        weights.embedding_weight = v;
+    }
+    if let Some(v) = params.recency_half_life_hours {
+        weights.recency_half_life_hours = v;
+    }
+
+    let context = ScoringContext {
+        current_repo: cached.current_repo.clone(),
+        current_cwd: cached.current_cwd.clone(),
+        query: cached.query_text.clone(),
+        now: chrono::Utc::now(),
+        markov_transitions: cached.markov_transitions.clone(),
+        weights: weights.clone(),
+    };
+
+    let scored_results = score_and_format(cached.candidates.clone(), &context, params.limit);
+
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(Json(RescoreResponse {
+        scored_results,
+        weights_used: WeightsInfo::from(&weights),
+        timing_ms: (elapsed * 100.0).round() / 100.0,
+    }))
+}
+
+async fn handle_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<StatusResponse>, StatusCode> {
+    let backend = match state.config.backend {
+        BackendChoice::Sqlite => "sqlite",
+        BackendChoice::Mongodb => "mongodb",
+    };
+    let count = state
+        .store
+        .count_commands()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let pipeline_available = {
+        #[cfg(feature = "mongo-pipeline")]
+        { state.mongo_store.is_some() }
+        #[cfg(not(feature = "mongo-pipeline"))]
+        { false }
+    };
+
+    Ok(Json(StatusResponse {
+        backend: backend.to_string(),
+        command_count: count,
+        pipeline_available,
+    }))
+}
+
+#[cfg(feature = "mongo-pipeline")]
+#[derive(Serialize)]
+struct PipelineSearchResponse {
+    scored_results: Vec<ScoredResult>,
+    pipeline_json: String,
+    weights_used: WeightsInfo,
+    timing_ms: f64,
+}
+
+#[cfg(feature = "mongo-pipeline")]
+async fn handle_pipeline_search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchParams>,
+) -> Result<Json<PipelineSearchResponse>, StatusCode> {
+    use command_rec_shared::PipelineContext;
+
+    let mongo = state.mongo_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+    let start = Instant::now();
+
+    let weights = state.config.scoring.clone();
+    let ctx = PipelineContext {
+        query: params.q.clone(),
+        current_repo: params.repo.clone(),
+        current_cwd: params.cwd.clone().unwrap_or_default(),
+        previous_command: params.previous_command.clone(),
+        now: chrono::Utc::now(),
+        weights: weights.clone(),
+        limit: params.limit,
+        candidate_pool_size: state.config.scoring.candidate_pool_size,
+    };
+
+    let (results, pipeline_docs) = mongo
+        .pipeline_search_raw(&ctx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let pipeline_json = pipeline_docs
+        .iter()
+        .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let pipeline_json = format!("[\n{pipeline_json}\n]");
+
+    let scored_results: Vec<ScoredResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| ScoredResult {
+            rank: i + 1,
+            command: r.command,
+            total_score: r.total_score,
+            breakdown: r.breakdown,
+            repo: r.repo,
+            timestamp: Some(r.timestamp),
+        })
+        .collect();
+
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(Json(PipelineSearchResponse {
+        scored_results,
+        pipeline_json,
+        weights_used: WeightsInfo::from(&weights),
+        timing_ms: (elapsed * 100.0).round() / 100.0,
+    }))
+}
+
+async fn handle_index() -> Html<&'static str> {
+    Html(include_str!("demo.html"))
+}
+
+pub fn run(config: Config, port: u16) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to create tokio runtime");
+
+    rt.block_on(async move {
+        let store: Arc<dyn HistoryStore> = match config.backend {
+            BackendChoice::Sqlite => {
+                let embedder_opt = None;
+                #[cfg(feature = "neural-embeddings")]
+                let embedder_opt = {
+                    use command_rec_shared::{Embedder, SentenceEmbedder};
+                    match SentenceEmbedder::new() {
+                        Ok(e) => Some(Arc::new(e) as Arc<dyn Embedder>),
+                        Err(e) => {
+                            eprintln!("Warning: could not load embedder: {e}");
+                            None
+                        }
+                    }
+                };
+                Arc::new(
+                    SqliteStore::open(&config.sqlite_db_path, embedder_opt)
+                        .expect("Failed to open SQLite database"),
+                )
+            }
+            BackendChoice::Mongodb => {
+                let conn = config
+                    .mongodb_connection_string
+                    .as_deref()
+                    .unwrap_or("mongodb://localhost:27017");
+                Arc::new(
+                    MongoDbStore::connect(conn, &config.mongodb_database_name, None)
+                        .await
+                        .expect("Failed to connect to MongoDB"),
+                )
+            }
+        };
+
+        // Keep a typed reference to the MongoDB store for pipeline scoring.
+        #[cfg(feature = "mongo-pipeline")]
+        let mongo_store: Option<Arc<MongoDbStore>> = if matches!(config.backend, BackendChoice::Mongodb) {
+            let conn = config
+                .mongodb_connection_string
+                .as_deref()
+                .unwrap_or("mongodb://localhost:27017");
+            Some(Arc::new(
+                MongoDbStore::connect(conn, &config.mongodb_database_name, None)
+                    .await
+                    .expect("Failed to connect to MongoDB for pipeline"),
+            ))
+        } else {
+            None
+        };
+
+        let state = Arc::new(AppState {
+            store,
+            config,
+            last_candidates: Mutex::new(None),
+            #[cfg(feature = "mongo-pipeline")]
+            mongo_store,
+        });
+
+        let app = {
+            let r = Router::new()
+                .route("/", get(handle_index))
+                .route("/api/search", get(handle_search))
+                .route("/api/rescore", get(handle_rescore))
+                .route("/api/status", get(handle_status));
+
+            #[cfg(feature = "mongo-pipeline")]
+            let r = r.route("/api/search-pipeline", get(handle_pipeline_search));
+
+            r.with_state(state)
+        };
+
+        let addr = format!("0.0.0.0:{port}");
+        println!("Debug server running at http://localhost:{port}");
+        println!("Press Ctrl+C to stop.");
+
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .expect("Failed to bind port");
+        axum::serve(listener, app)
+            .await
+            .expect("Server error");
+    });
+}

@@ -38,6 +38,7 @@ neural-embeddings = [
     "sqlite-vec",
     "zerocopy",
 ]
+mongo-pipeline = []
 accelerate = [
     "candle-core/accelerate",
     "candle-nn/accelerate",

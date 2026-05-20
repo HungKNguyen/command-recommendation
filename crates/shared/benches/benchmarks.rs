@@ -9,6 +9,17 @@ use command_rec_shared::sqlite_store::SqliteStore;
 use command_rec_shared::storage::HistoryStore;
 use command_rec_shared::types::{Command, CommandCandidate, SearchQuery};
 
+/// Generate a unique database name with timestamp + random suffix to avoid
+/// collisions when running multiple benchmark processes in parallel.
+fn unique_db_name(prefix: &str) -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let pid = std::process::id();
+    format!("{prefix}_{ts}_{pid}")
+}
+
 // ---------------------------------------------------------------------------
 // Realistic command corpus
 // ---------------------------------------------------------------------------
@@ -445,100 +456,289 @@ fn bench_mongodb(c: &mut Criterion) {
     };
 
     let rt = build_tokio_runtime();
-    let mut group = c.benchmark_group("mongodb");
-    group.measurement_time(Duration::from_secs(10));
-    // Fewer samples since MongoDB ops are slower and network-bound
-    group.sample_size(30);
+    let weighted = build_weighted_commands();
 
-    // Connect and seed
-    let db_name = "command_rec_bench";
-    let store = rt.block_on(async {
-        use command_rec_shared::mongodb_store::MongoDbStore;
+    // Use separate databases for read vs write benchmarks so save_command
+    // (which inserts ~150k docs during its measurement window) can't inflate
+    // the collection that search benchmarks query.
+    let db_read: &str = &unique_db_name("bench_read");
+    let db_write: &str = &unique_db_name("bench_write");
 
-        // Clean previous bench data
-        let client = mongodb::Client::with_uri_str(&conn_string)
-            .await
-            .unwrap();
-        client.database(db_name).drop().await.ok();
-
-        // Connect with fresh indexes
-        MongoDbStore::connect(&conn_string, db_name, None)
-            .await
-            .expect("Failed to connect to MongoDB for benchmarks")
+    let client = rt.block_on(async {
+        mongodb::Client::with_uri_str(&conn_string).await.unwrap()
     });
 
-    // Seed with 5000 commands (MongoDB seeding is slower, keep it moderate)
-    let weighted = build_weighted_commands();
+    // Seed the read database with exactly 5000 commands
+    let read_store = rt.block_on(async {
+        use command_rec_shared::mongodb_store::MongoDbStore;
+        client.database(db_read).drop().await.ok();
+        MongoDbStore::connect(&conn_string, db_read, None)
+            .await
+            .expect("Failed to connect to MongoDB for read benchmarks")
+    });
     let mongo_db_size = 5000;
     for i in 0..mongo_db_size {
         let cmd = make_command(i, &weighted);
-        rt.block_on(store.save_command(&cmd)).unwrap();
+        rt.block_on(read_store.save_command(&cmd)).unwrap();
     }
 
-    // Bench: save
+    // Seed a separate write database for save/transition benchmarks
+    let write_store = rt.block_on(async {
+        use command_rec_shared::mongodb_store::MongoDbStore;
+        client.database(db_write).drop().await.ok();
+        MongoDbStore::connect(&conn_string, db_write, None)
+            .await
+            .expect("Failed to connect to MongoDB for write benchmarks")
+    });
+
+    // --- Read benchmarks (fixed 5000-doc collection) ---
     {
-        let mut i = mongo_db_size;
-        group.bench_function("save_command/5000", |b| {
-            b.iter(|| {
-                let cmd = make_command(i, &weighted);
-                rt.block_on(store.save_command(&cmd)).unwrap();
-                i += 1;
-            });
-        });
-    }
+        let mut group = c.benchmark_group("mongodb");
+        group.measurement_time(Duration::from_secs(10));
+        group.sample_size(30);
 
-    // Bench: text search with varied queries
-    let queries = [
-        ("single_word", "cargo"),
-        ("multi_word", "git commit"),
-        ("fts5_miss", "zyxwvut"),
-        ("semantic_only", "start containers"),
-    ];
-    for (query_name, query_text) in &queries {
-        let query = make_query(query_text);
-        group.bench_function(format!("search/q={query_name}/5000"), |b| {
-            b.iter(|| {
-                rt.block_on(store.search_commands(black_box(&query))).unwrap()
+        let queries = [
+            ("single_word", "cargo"),
+            ("multi_word", "git commit"),
+            ("fts5_miss", "zyxwvut"),
+            ("semantic_only", "start containers"),
+        ];
+        for (query_name, query_text) in &queries {
+            let query = make_query(query_text);
+            group.bench_function(format!("search/q={query_name}/5000"), |b| {
+                b.iter(|| {
+                    rt.block_on(read_store.search_commands(black_box(&query))).unwrap()
+                });
             });
-        });
-    }
+        }
 
-    // Bench: empty query
-    {
         let query = make_query("");
         group.bench_function("search/empty_query/5000", |b| {
             b.iter(|| {
-                rt.block_on(store.search_commands(black_box(&query))).unwrap()
+                rt.block_on(read_store.search_commands(black_box(&query))).unwrap()
             });
         });
-    }
 
-    // Bench: search + score pipeline
-    {
         let query = make_query("cargo");
         let ctx = scoring_context("cargo");
         group.bench_function("search_and_score/5000", |b| {
             b.iter(|| {
                 let candidates = rt
-                    .block_on(store.search_commands(black_box(&query)))
+                    .block_on(read_store.search_commands(black_box(&query)))
                     .unwrap();
                 let mut results = score_candidates(candidates, black_box(&ctx));
                 results.truncate(query.limit);
                 results
             });
         });
+
+        group.finish();
     }
 
-    // Bench: record_transition
+    // --- Write benchmarks (separate database, won't inflate read collection) ---
     {
+        let mut group = c.benchmark_group("mongodb_write");
+        group.measurement_time(Duration::from_secs(10));
+        group.sample_size(30);
+
         let mut i = 0usize;
+        group.bench_function("save_command", |b| {
+            b.iter(|| {
+                let cmd = make_command(i, &weighted);
+                rt.block_on(write_store.save_command(&cmd)).unwrap();
+                i += 1;
+            });
+        });
+
+        let mut j = 0usize;
         group.bench_function("record_transition", |b| {
             b.iter(|| {
-                let from = format!("cmd-from-{}", i % 50);
-                let to = format!("cmd-to-{}", i % 50);
-                rt.block_on(store.record_transition("repo", &from, &to))
+                let from = format!("cmd-from-{}", j % 50);
+                let to = format!("cmd-to-{}", j % 50);
+                rt.block_on(write_store.record_transition("repo", &from, &to))
                     .unwrap();
-                i += 1;
+                j += 1;
+            });
+        });
+
+        group.finish();
+    }
+
+    // Cleanup
+    rt.block_on(async {
+        client.database(db_read).drop().await.ok();
+        client.database(db_write).drop().await.ok();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// MongoDB pipeline scoring benchmarks (gated behind feature flag + env var)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "mongo-pipeline"))]
+fn bench_mongo_pipeline(c: &mut Criterion) {
+    let _ = c;
+    eprintln!(
+        "Skipping MongoDB pipeline benchmarks. Build with --features mongo-pipeline and set BENCH_MONGODB to enable."
+    );
+}
+
+#[cfg(feature = "mongo-pipeline")]
+fn bench_mongo_pipeline(c: &mut Criterion) {
+    use command_rec_shared::mongodb_store::pipeline::PipelineContext;
+    use command_rec_shared::mongodb_store::MongoDbStore;
+
+    let conn_string = match std::env::var("BENCH_MONGODB") {
+        Ok(s) if !s.is_empty() => s,
+        _ => {
+            eprintln!(
+                "Skipping MongoDB pipeline benchmarks. Set BENCH_MONGODB=mongodb://localhost:27017 to enable."
+            );
+            return;
+        }
+    };
+
+    let rt = build_tokio_runtime();
+    let mut group = c.benchmark_group("mongo_pipeline");
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(30);
+
+    let db_name: &str = &unique_db_name("bench_pipeline");
+    let store = rt.block_on(async {
+        let client = mongodb::Client::with_uri_str(&conn_string).await.unwrap();
+        client.database(db_name).drop().await.ok();
+        MongoDbStore::connect(&conn_string, db_name, None)
+            .await
+            .expect("Failed to connect to MongoDB for pipeline benchmarks")
+    });
+
+    // Seed 5000 commands
+    let weighted = build_weighted_commands();
+    let db_size = 5000;
+    eprintln!("Seeding {db_size} commands into MongoDB for pipeline benchmarks...");
+    for i in 0..db_size {
+        let cmd = make_command(i, &weighted);
+        rt.block_on(store.save_command(&cmd)).unwrap();
+    }
+
+    // Seed Markov transitions (simulate realistic command sequences)
+    let transition_pairs = [
+        ("git add .", "git commit -m 'wip'", 30),
+        ("git add .", "git status", 15),
+        ("git commit -m 'wip'", "git push", 25),
+        ("cargo build", "cargo test", 20),
+        ("cargo build", "cargo run", 10),
+        ("cargo test", "cargo build", 8),
+        ("npm install", "npm run dev", 12),
+        ("docker compose up -d", "docker ps", 10),
+    ];
+    for (from, to, count) in &transition_pairs {
+        for _ in 0..*count {
+            rt.block_on(store.record_transition("my-project", from, to)).unwrap();
+        }
+    }
+
+    let weights = ScoringWeights::default();
+
+    // --- Pipeline search: text queries ---
+    let queries = [
+        ("single_word", "cargo"),
+        ("multi_word", "git commit"),
+        ("fts5_miss", "zyxwvut"),
+        ("semantic_only", "start containers"),
+    ];
+
+    for (query_name, query_text) in &queries {
+        let ctx = PipelineContext {
+            query: query_text.to_string(),
+            current_repo: Some("my-project".to_string()),
+            current_cwd: "/home/user/projects/my-project".to_string(),
+            previous_command: Some("git add .".to_string()),
+            now: Utc::now(),
+            weights: weights.clone(),
+            limit: 10,
+            candidate_pool_size: 200,
+        };
+
+        group.bench_function(format!("search/q={query_name}/5000"), |b| {
+            b.iter(|| {
+                rt.block_on(store.pipeline_search(black_box(&ctx))).unwrap()
+            });
+        });
+    }
+
+    // --- Pipeline search: empty query ---
+    {
+        let ctx = PipelineContext {
+            query: String::new(),
+            current_repo: Some("my-project".to_string()),
+            current_cwd: "/home/user/projects/my-project".to_string(),
+            previous_command: Some("git add .".to_string()),
+            now: Utc::now(),
+            weights: weights.clone(),
+            limit: 10,
+            candidate_pool_size: 200,
+        };
+
+        group.bench_function("search/empty_query/5000", |b| {
+            b.iter(|| {
+                rt.block_on(store.pipeline_search(black_box(&ctx))).unwrap()
+            });
+        });
+    }
+
+    // --- Pipeline vs Rust scoring comparison ---
+    // Same query, both paths — shows the latency difference
+    {
+        let query_text = "cargo";
+        let query = make_query(query_text);
+        let scoring_ctx = scoring_context(query_text);
+
+        let pipeline_ctx = PipelineContext {
+            query: query_text.to_string(),
+            current_repo: Some("my-project".to_string()),
+            current_cwd: "/home/user/projects/my-project/src".to_string(),
+            previous_command: Some("git add .".to_string()),
+            now: Utc::now(),
+            weights: weights.clone(),
+            limit: 10,
+            candidate_pool_size: 200,
+        };
+
+        group.bench_function("vs_rust/pipeline/5000", |b| {
+            b.iter(|| {
+                rt.block_on(store.pipeline_search(black_box(&pipeline_ctx))).unwrap()
+            });
+        });
+
+        group.bench_function("vs_rust/rust_scoring/5000", |b| {
+            b.iter(|| {
+                let candidates = rt
+                    .block_on(store.search_commands(black_box(&query)))
+                    .unwrap();
+                let mut results = score_candidates(candidates, black_box(&scoring_ctx));
+                results.truncate(10);
+                results
+            });
+        });
+    }
+
+    // --- Pipeline with no markov context (previous_command = None) ---
+    {
+        let ctx = PipelineContext {
+            query: "cargo".to_string(),
+            current_repo: Some("my-project".to_string()),
+            current_cwd: "/home/user/projects/my-project".to_string(),
+            previous_command: None,
+            now: Utc::now(),
+            weights: weights.clone(),
+            limit: 10,
+            candidate_pool_size: 200,
+        };
+
+        group.bench_function("search/no_markov/5000", |b| {
+            b.iter(|| {
+                rt.block_on(store.pipeline_search(black_box(&ctx))).unwrap()
             });
         });
     }
@@ -547,9 +747,7 @@ fn bench_mongodb(c: &mut Criterion) {
 
     // Cleanup
     rt.block_on(async {
-        let client = mongodb::Client::with_uri_str(&conn_string)
-            .await
-            .unwrap();
+        let client = mongodb::Client::with_uri_str(&conn_string).await.unwrap();
         client.database(db_name).drop().await.ok();
     });
 }
@@ -700,6 +898,7 @@ criterion_group!(
     bench_search_and_score,
     bench_record_transition,
     bench_mongodb,
+    bench_mongo_pipeline,
     bench_embeddings,
 );
 criterion_main!(benches);

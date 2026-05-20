@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 pub mod config;
 pub mod embedder;
 pub mod import;
@@ -18,11 +20,13 @@ pub use ipc::{
     SearchResponse, Status, StatusResponse,
 };
 pub use mongodb_store::MongoDbStore;
+#[cfg(feature = "mongo-pipeline")]
+pub use mongodb_store::{PipelineContext, PipelineScoredResult};
 pub use scoring::{score_candidates, transitions_to_map, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};
 pub use sqlite_store::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};
-pub use types::{Command, CommandCandidate, Recommendation, SearchQuery};
+pub use types::{Command, CommandCandidate, Recommendation, SearchDebugInfo, SearchQuery};
 
 pub use import::{
     build_dedup_set, detect_history_files, import_commands, parse_bash_history, parse_fish_history,

@@ -62,3 +62,14 @@ pub struct CommandCandidate {
     /// Raw scores from the backend (e.g., fts5_rank, text_score, embedding_similarity).
     pub raw_scores: HashMap<String, f64>,
 }
+
+/// Debug information about a search query, for the demo/debug UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchDebugInfo {
+    /// Which backend handled the query ("sqlite" or "mongodb").
+    pub backend: String,
+    /// The raw query sent to the database (FTS5 SQL or MongoDB pipeline JSON).
+    pub raw_query: String,
+    /// Number of candidates returned by the database before scoring.
+    pub candidates_found: usize,
+}

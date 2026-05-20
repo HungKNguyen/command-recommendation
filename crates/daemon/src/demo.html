@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>command-rec debug server</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; background: #0f172a; color: #e2e8f0; font-size: 14px; }
+  header { background: #1e293b; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; }
+  header h1 { font-size: 18px; font-weight: 600; color: #f1f5f9; }
+  .status { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #94a3b8; }
+  .status .dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; }
+  .status .dot.ok { background: #22c55e; }
+  .main { display: grid; grid-template-columns: 300px 1fr; gap: 0; min-height: calc(100vh - 49px); }
+  .panel { padding: 16px; }
+  .sidebar { background: #1e293b; border-right: 1px solid #334155; overflow-y: auto; }
+  .content { overflow-y: auto; padding: 16px 24px; }
+  label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 4px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; }
+  input[type="text"] { width: 100%; padding: 8px 10px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; font-size: 14px; margin-bottom: 12px; }
+  input[type="text"]:focus { outline: none; border-color: #3b82f6; }
+  .section-title { font-size: 13px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid #334155; }
+  .weight-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .weight-row label { margin: 0; min-width: 70px; font-size: 11px; }
+  .weight-row input[type="range"] { flex: 1; accent-color: #3b82f6; }
+  .weight-row .val { font-size: 12px; color: #60a5fa; min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
+  button { padding: 6px 14px; border: 1px solid #334155; background: #1e293b; color: #94a3b8; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  button:hover { background: #334155; color: #e2e8f0; }
+  .stats { display: flex; gap: 16px; margin-bottom: 12px; font-size: 13px; color: #94a3b8; }
+  .stats span { background: #1e293b; padding: 4px 10px; border-radius: 4px; }
+  .stats .timing { color: #22c55e; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 8px 10px; background: #1e293b; color: #94a3b8; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; position: sticky; top: 0; }
+  td { padding: 6px 10px; border-bottom: 1px solid #1e293b; font-variant-numeric: tabular-nums; }
+  tr:hover td { background: #1e293b; }
+  .cmd { font-family: 'SF Mono', 'Fira Code', monospace; color: #f1f5f9; }
+  .score-cell { text-align: right; }
+  .collapsible { margin-top: 16px; }
+  .collapsible summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #94a3b8; padding: 8px 0; }
+  .collapsible summary:hover { color: #e2e8f0; }
+  pre { background: #1e293b; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; color: #94a3b8; line-height: 1.5; white-space: pre-wrap; word-break: break-all; margin-top: 8px; }
+  .empty { text-align: center; color: #475569; padding: 40px; font-size: 15px; }
+  .raw-table { margin-top: 8px; }
+  .raw-table td { font-size: 12px; color: #94a3b8; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>command-rec debug server</h1>
+  <div class="status">
+    <span id="backend-label">--</span>
+    <span id="cmd-count">--</span> commands
+    <span class="dot" id="status-dot"></span>
+  </div>
+</header>
+
+<div class="main">
+  <div class="sidebar panel">
+    <label for="q">Search Query</label>
+    <input type="text" id="q" placeholder="cargo build, git commit, ..." autofocus>
+
+    <label for="repo">Repository</label>
+    <input type="text" id="repo" placeholder="/path/to/repo">
+
+    <label for="cwd">Working Directory</label>
+    <input type="text" id="cwd" placeholder="/path/to/cwd">
+
+    <label for="prev">Previous Command</label>
+    <input type="text" id="prev" placeholder="git add .">
+
+    <div class="section-title" id="pipeline-toggle-section" style="display:none;">Scoring Mode</div>
+    <div id="pipeline-toggle-wrap" style="display:none; margin-bottom:12px;">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;">
+        <input type="checkbox" id="pipeline-toggle">
+        <span id="pipeline-label">Rust scoring</span>
+      </label>
+    </div>
+
+    <div class="section-title">Scoring Weights</div>
+    <div id="sliders"></div>
+    <button id="reset-btn" style="margin-top:8px;">Reset to Defaults</button>
+  </div>
+
+  <div class="content">
+    <div class="stats">
+      <span>Timing: <b class="timing" id="timing">--</b></span>
+      <span>Candidates: <b id="cand-count">--</b></span>
+      <span>Results: <b id="res-count">--</b></span>
+    </div>
+
+    <table id="results-table">
+      <thead><tr id="results-head"></tr></thead>
+      <tbody id="results-body"></tbody>
+    </table>
+    <div class="empty" id="empty-msg">Type a query or leave blank to see recent commands</div>
+
+    <details class="collapsible" id="db-query-section">
+      <summary>DB Query</summary>
+      <pre id="db-query-pre"></pre>
+    </details>
+
+    <details class="collapsible" id="raw-section">
+      <summary>Raw Candidates (before scoring)</summary>
+      <table class="raw-table" id="raw-table">
+        <thead><tr><th>Command</th><th>Repo</th><th>CWD</th><th>Raw Scores</th></tr></thead>
+        <tbody id="raw-body"></tbody>
+      </table>
+    </details>
+  </div>
+</div>
+
+<script>
+const SIGNAL_KEYS = ['repo_match','cwd_match','recency','frequency','fuzzy_match','markov','embedding_similarity'];
+const WEIGHT_DEFS = [
+  { key: 'repo_weight', label: 'Repo', min: 0, max: 10, step: 0.1 },
+  { key: 'cwd_weight', label: 'CWD', min: 0, max: 10, step: 0.1 },
+  { key: 'recency_weight', label: 'Recency', min: 0, max: 10, step: 0.1 },
+  { key: 'frequency_weight', label: 'Frequency', min: 0, max: 10, step: 0.1 },
+  { key: 'fuzzy_match_weight', label: 'Fuzzy', min: 0, max: 10, step: 0.1 },
+  { key: 'markov_weight', label: 'Markov', min: 0, max: 10, step: 0.1 },
+  { key: 'embedding_weight', label: 'Embed', min: 0, max: 10, step: 0.1 },
+  { key: 'recency_half_life_hours', label: 'Half-life', min: 1, max: 168, step: 1 },
+];
+
+let defaultWeights = {};
+let debounceTimer = null;
+let rescoreTimer = null;
+let pipelineAvailable = false;
+let pipelineMode = false;
+
+// Build sliders
+const slidersDiv = document.getElementById('sliders');
+WEIGHT_DEFS.forEach(w => {
+  const row = document.createElement('div');
+  row.className = 'weight-row';
+  row.innerHTML = `<label>${w.label}</label><input type="range" id="w-${w.key}" min="${w.min}" max="${w.max}" step="${w.step}" value="0"><span class="val" id="v-${w.key}">0</span>`;
+  slidersDiv.appendChild(row);
+  row.querySelector('input').addEventListener('input', e => {
+    document.getElementById(`v-${w.key}`).textContent = parseFloat(e.target.value).toFixed(w.step < 1 ? 1 : 0);
+    clearTimeout(rescoreTimer);
+    rescoreTimer = setTimeout(doRescore, 100);
+  });
+});
+
+document.getElementById('reset-btn').addEventListener('click', () => {
+  WEIGHT_DEFS.forEach(w => {
+    const v = defaultWeights[w.key] || 0;
+    document.getElementById(`w-${w.key}`).value = v;
+    document.getElementById(`v-${w.key}`).textContent = parseFloat(v).toFixed(w.step < 1 ? 1 : 0);
+  });
+  doRescore();
+});
+
+// Pipeline toggle
+document.getElementById('pipeline-toggle').addEventListener('change', e => {
+  pipelineMode = e.target.checked;
+  document.getElementById('pipeline-label').textContent = pipelineMode ? 'MongoDB pipeline scoring' : 'Rust scoring';
+  doSearch();
+});
+
+// Search on input
+['q','repo','cwd','prev'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(doSearch, 300);
+  });
+});
+
+function scoreColor(val, max) {
+  if (max <= 0) return 'transparent';
+  const ratio = Math.min(val / max, 1);
+  const r = Math.round(30 + (1 - ratio) * 0);
+  const g = Math.round(30 + ratio * 140);
+  const b = Math.round(30 + (1 - ratio) * 0);
+  return `rgba(${r},${g},${b},0.3)`;
+}
+
+function renderResults(scored, weights) {
+  const head = document.getElementById('results-head');
+  const body = document.getElementById('results-body');
+  const empty = document.getElementById('empty-msg');
+
+  if (!scored || scored.length === 0) {
+    head.innerHTML = '';
+    body.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+
+  // Find max per column for coloring
+  const maxes = {};
+  SIGNAL_KEYS.forEach(k => { maxes[k] = Math.max(...scored.map(r => r.breakdown[k] || 0)); });
+  const maxTotal = Math.max(...scored.map(r => r.total_score));
+
+  head.innerHTML = '<th>#</th><th>Command</th><th class="score-cell">Total</th>' +
+    SIGNAL_KEYS.map(k => `<th class="score-cell">${k.replace('_',' ')}</th>`).join('');
+
+  body.innerHTML = scored.map(r => {
+    const cols = SIGNAL_KEYS.map(k => {
+      const v = r.breakdown[k] || 0;
+      return `<td class="score-cell" style="background:${scoreColor(v, maxes[k])}">${v.toFixed(2)}</td>`;
+    }).join('');
+    return `<tr>
+      <td>${r.rank}</td>
+      <td class="cmd">${escHtml(r.command)}</td>
+      <td class="score-cell" style="background:${scoreColor(r.total_score, maxTotal)}"><b>${r.total_score.toFixed(2)}</b></td>
+      ${cols}
+    </tr>`;
+  }).join('');
+}
+
+function escHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+async function doSearch() {
+  const params = new URLSearchParams();
+  const q = document.getElementById('q').value;
+  const repo = document.getElementById('repo').value;
+  const cwd = document.getElementById('cwd').value;
+  const prev = document.getElementById('prev').value;
+
+  params.set('q', q);
+  if (repo) params.set('repo', repo);
+  if (cwd) params.set('cwd', cwd);
+  if (prev) params.set('previous_command', prev);
+  params.set('limit', '20');
+
+  try {
+    if (pipelineMode) {
+      // MongoDB pipeline scoring mode
+      const resp = await fetch('/api/search-pipeline?' + params);
+      const data = await resp.json();
+
+      document.getElementById('timing').textContent = data.timing_ms + 'ms (pipeline)';
+      document.getElementById('cand-count').textContent = '--';
+      document.getElementById('res-count').textContent = data.scored_results.length;
+
+      renderResults(data.scored_results, data.weights_used);
+      document.getElementById('db-query-pre').textContent = data.pipeline_json;
+      document.getElementById('raw-body').innerHTML = '<tr><td colspan="4" style="color:#475569">Raw candidates not available in pipeline mode — scoring happens inside MongoDB</td></tr>';
+    } else {
+      // Rust scoring mode (default)
+      const resp = await fetch('/api/search?' + params);
+      const data = await resp.json();
+
+      document.getElementById('timing').textContent = data.timing_ms + 'ms';
+      document.getElementById('cand-count').textContent = data.db_query.candidates_found;
+      document.getElementById('res-count').textContent = data.scored_results.length;
+
+      // Set default weights from response
+      defaultWeights = data.weights_used;
+      WEIGHT_DEFS.forEach(w => {
+        const slider = document.getElementById(`w-${w.key}`);
+        if (!slider.dataset.touched) {
+          slider.value = data.weights_used[w.key];
+          document.getElementById(`v-${w.key}`).textContent =
+            parseFloat(data.weights_used[w.key]).toFixed(w.step < 1 ? 1 : 0);
+        }
+      });
+
+      renderResults(data.scored_results, data.weights_used);
+      document.getElementById('db-query-pre').textContent = data.db_query.raw_query;
+
+      const rawBody = document.getElementById('raw-body');
+      rawBody.innerHTML = data.raw_candidates.map(c =>
+        `<tr><td class="cmd">${escHtml(c.command)}</td><td>${escHtml(c.repo || '-')}</td><td>${escHtml(c.cwd)}</td><td>${JSON.stringify(c.raw_scores)}</td></tr>`
+      ).join('');
+    }
+  } catch(e) {
+    console.error('Search failed:', e);
+  }
+}
+
+async function doRescore() {
+  const params = new URLSearchParams();
+  params.set('limit', '20');
+  WEIGHT_DEFS.forEach(w => {
+    params.set(w.key, document.getElementById(`w-${w.key}`).value);
+  });
+
+  try {
+    const resp = await fetch('/api/rescore?' + params);
+    if (!resp.ok) return; // no cached candidates yet
+    const data = await resp.json();
+
+    document.getElementById('timing').textContent = data.timing_ms + 'ms (rescore)';
+    document.getElementById('res-count').textContent = data.scored_results.length;
+    renderResults(data.scored_results, data.weights_used);
+  } catch(e) {
+    console.error('Rescore failed:', e);
+  }
+}
+
+// Track if user has manually adjusted sliders
+document.querySelectorAll('#sliders input[type="range"]').forEach(el => {
+  el.addEventListener('input', () => { el.dataset.touched = '1'; });
+});
+
+// Fetch status + initial search on load
+(async () => {
+  try {
+    const resp = await fetch('/api/status');
+    const data = await resp.json();
+    document.getElementById('backend-label').textContent = data.backend;
+    document.getElementById('cmd-count').textContent = data.command_count.toLocaleString();
+    document.getElementById('status-dot').classList.add('ok');
+    if (data.pipeline_available) {
+      pipelineAvailable = true;
+      document.getElementById('pipeline-toggle-section').style.display = '';
+      document.getElementById('pipeline-toggle-wrap').style.display = '';
+    }
+  } catch(e) {
+    document.getElementById('backend-label').textContent = 'disconnected';
+  }
+  doSearch();
+})();
+</script>
+</body>
+</html>

@@ -29,6 +29,8 @@ enum ShellArg {
     Auto,
 }
 
+mod demo_server;
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the daemon in the background
@@ -42,6 +44,12 @@ enum Commands {
         /// Shell type to import from (default: auto-detect)
         #[arg(long, default_value = "auto")]
         shell: ShellArg,
+    },
+    /// Launch interactive debug server for exploring scoring
+    Demo {
+        /// Port to serve on
+        #[arg(long, default_value = "3000")]
+        port: u16,
     },
 }
 
@@ -780,6 +788,7 @@ fn main() {
         Commands::Stop => handle_stop(&config),
         Commands::Status => handle_status(&config),
         Commands::Import { shell } => handle_import(&config, shell),
+        Commands::Demo { port } => demo_server::run(config, port),
     }
 }
 

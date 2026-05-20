@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 
 use crate::embedder::Embedder;
 use crate::storage::{HistoryStore, StorageError, Transition};
-use crate::types::{Command, CommandCandidate, SearchQuery};
+use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
 ///
@@ -492,6 +492,51 @@ impl HistoryStore for SqliteStore {
         })
         .await
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn search_commands_debug(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
+        let raw_query = if query.query.trim().is_empty() {
+            format!(
+                "SELECT ... FROM commands GROUP BY command ORDER BY MAX(id) DESC LIMIT {}",
+                query.candidate_pool_size
+            )
+        } else {
+            let fts_query = query
+                .query
+                .split_whitespace()
+                .filter(|word| {
+                    let upper = word.to_uppercase();
+                    !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR")
+                })
+                .map(|word| format!("\"{}\"*", word.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp, \
+                 latest.exit_code, latest.session_id, sub.best_rank, sub.freq \
+                 FROM (\
+                     SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank \
+                     FROM commands_fts f JOIN commands c ON c.id = f.rowid \
+                     WHERE commands_fts MATCH '{fts_query}' \
+                     GROUP BY c.command\
+                 ) sub \
+                 JOIN commands latest ON latest.id = sub.latest_id \
+                 ORDER BY sub.best_rank \
+                 LIMIT {}",
+                query.candidate_pool_size
+            )
+        };
+
+        let candidates = self.search_commands(query).await?;
+        let info = SearchDebugInfo {
+            backend: "sqlite".to_string(),
+            raw_query,
+            candidates_found: candidates.len(),
+        };
+        Ok((candidates, info))
     }
 
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {

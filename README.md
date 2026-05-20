@@ -205,6 +205,20 @@ Build with `--features neural-embeddings` to enable semantic search on both back
 
 Without this feature, the daemon uses text search + heuristic scoring only (no embedding computation, no model download).
 
+## MongoDB Pipeline Scoring Feature
+
+Build with `--features mongo-pipeline` to enable MongoDB aggregation pipeline scoring:
+
+```bash
+cargo build --release --features mongo-pipeline
+# Or combine with embeddings:
+cargo build --release --features neural-embeddings,mongo-pipeline
+```
+
+This moves all 7 scoring signals into a single MongoDB aggregation pipeline — repo match, cwd match, recency (exponential decay via `$exp`), frequency (normalized via `$setWindowFields`), fuzzy text match (word-prefix overlap via `$split`/`$filter`/`$indexOfCP`), Markov chain prediction (`$lookup` to transitions collection), and embedding similarity (`$vectorSearch`).
+
+The debug server (`command-rec demo`) shows a toggle between Rust scoring and MongoDB pipeline scoring when this feature is enabled with a MongoDB backend, allowing side-by-side comparison.
+
 ## Interaction Modes
 
 Each mode can be independently enabled/disabled in the `[features]` config section.
@@ -225,6 +239,23 @@ After each command, the system predicts likely next commands based on Markov cha
 ### Prefix Predictions / Ghost Text (`enable_ghost_text`)
 
 As you type, ghost text appears showing the top suggestion matching your prefix. Press Tab or Right arrow to accept, or keep typing to refine. The debounce interval (`debounce_ms`) controls how frequently the daemon is queried.
+
+### Debug Server (`command-rec demo`)
+
+Launch an interactive web UI for exploring and tuning the scoring engine:
+
+```bash
+command-rec demo --port 3000
+```
+
+Open `http://localhost:3000` to get:
+- **Live search** — type a query, set repo/cwd/previous command context
+- **Score breakdown table** — see each signal's contribution per result, color-coded
+- **Weight sliders** — drag to re-rank results instantly (no DB round-trip)
+- **DB query inspector** — see the actual FTS5 SQL or MongoDB pipeline sent to the database
+- **Raw candidates** — inspect pre-scoring results from the database
+
+When built with `--features mongo-pipeline` and using the MongoDB backend, a toggle appears to switch between Rust scoring and MongoDB aggregation pipeline scoring — all 7 signals computed inside a single MongoDB pipeline.
 
 ## Development
 
