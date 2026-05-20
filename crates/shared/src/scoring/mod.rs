@@ -20,19 +20,12 @@ pub struct ScoringContext {
     pub query: String,
     /// The current time (for recency scoring).
     pub now: DateTime<Utc>,
-    /// Markov transition data from the previous command (if any).
-    /// Maps to_command -> transition count.
-    pub markov_transitions: HashMap<String, u64>,
+    /// Markov transitions from the previous command (all cwds in the repo).
+    /// The scorer blends cwd-specific and repo-level probabilities using
+    /// Bayesian shrinkage: α * P(cwd) + (1-α) * P(repo), where α = C/R.
+    pub markov_transitions: Vec<Transition>,
     /// Configurable scoring weights.
     pub weights: ScoringWeights,
-}
-
-/// Build a markov_transitions map from a list of Transition records.
-pub fn transitions_to_map(transitions: &[Transition]) -> HashMap<String, u64> {
-    transitions
-        .iter()
-        .map(|t| (t.to_command.clone(), t.count))
-        .collect()
 }
 
 /// Score and rank a set of command candidates using heuristic signals.
@@ -112,20 +105,41 @@ fn score_single(
     let fuzzy_score = fuzzy_match_score(&context.query, &candidate.command.command);
     breakdown.insert("fuzzy_match".to_string(), fuzzy_score * w.fuzzy_match_weight);
 
-    // 6. Markov chain: boost commands that commonly follow the previous command
+    // 6. Markov chain: blended cwd-specific and repo-level transition probabilities.
+    // Uses Bayesian shrinkage: α * P(cwd) + (1-α) * P(repo), where α = C/R
+    // (C = cwd total transitions, R = repo total transitions).
     let markov_score = if context.markov_transitions.is_empty() {
         0.0
     } else {
-        let total_count: u64 = context.markov_transitions.values().sum();
-        if total_count > 0 {
-            let count = context
-                .markov_transitions
-                .get(&candidate.command.command)
-                .copied()
-                .unwrap_or(0);
-            count as f64 / total_count as f64
-        } else {
+        let cmd = &candidate.command.command;
+        let current_cwd = &context.current_cwd;
+
+        // R = total transitions from previous_command in this repo (all cwds)
+        let repo_total: u64 = context.markov_transitions.iter().map(|t| t.count).sum();
+        // C = total transitions from this cwd only
+        let cwd_total: u64 = context.markov_transitions.iter()
+            .filter(|t| t.cwd == *current_cwd)
+            .map(|t| t.count).sum();
+        // r = transitions to this candidate across all cwds
+        let repo_count: u64 = context.markov_transitions.iter()
+            .filter(|t| t.to_command == *cmd)
+            .map(|t| t.count).sum();
+        // c = transitions to this candidate from this cwd
+        let cwd_count: u64 = context.markov_transitions.iter()
+            .filter(|t| t.to_command == *cmd && t.cwd == *current_cwd)
+            .map(|t| t.count).sum();
+
+        if repo_total == 0 {
             0.0
+        } else {
+            let alpha = cwd_total as f64 / repo_total as f64;
+            let repo_prob = repo_count as f64 / repo_total as f64;
+            let cwd_prob = if cwd_total > 0 {
+                cwd_count as f64 / cwd_total as f64
+            } else {
+                0.0
+            };
+            alpha * cwd_prob + (1.0 - alpha) * repo_prob
         }
     };
     breakdown.insert("markov".to_string(), markov_score * w.markov_weight);
@@ -229,7 +243,7 @@ mod tests {
             current_cwd: "/my-repo/src".to_string(),
             query: "cargo".to_string(),
             now: Utc::now(),
-            markov_transitions: HashMap::new(),
+            markov_transitions: Vec::new(),
             weights: ScoringWeights {
                 embedding_weight: 0.0,
                 ..ScoringWeights::default()
@@ -373,7 +387,7 @@ mod tests {
             current_cwd: "/home/user".to_string(),
             query: "ls".to_string(),
             now: Utc::now(),
-            markov_transitions: HashMap::new(),
+            markov_transitions: Vec::new(),
             weights: ScoringWeights { embedding_weight: 0.0, ..ScoringWeights::default() },
         };
         let candidates = vec![make_candidate("ls -la", "/home/user", None, 0, 1.0)];
@@ -386,10 +400,10 @@ mod tests {
     #[test]
     fn test_markov_boost() {
         let mut ctx = default_context();
-        ctx.markov_transitions = HashMap::from([
-            ("cargo test".to_string(), 8),
-            ("cargo run".to_string(), 2),
-        ]);
+        ctx.markov_transitions = vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 8 },
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 2 },
+        ];
 
         let candidates = vec![
             make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0),
@@ -432,7 +446,9 @@ mod tests {
     #[test]
     fn test_markov_unknown_command_is_zero() {
         let mut ctx = default_context();
-        ctx.markov_transitions = HashMap::from([("cargo test".to_string(), 5)]);
+        ctx.markov_transitions = vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 5 },
+        ];
 
         // "cargo build" is not in the transitions map
         let candidates = vec![make_candidate(
@@ -451,7 +467,9 @@ mod tests {
     fn test_markov_reranks_results() {
         let mut ctx = default_context();
         // Strong Markov signal for "cargo run" which would otherwise rank lower
-        ctx.markov_transitions = HashMap::from([("cargo run".to_string(), 10)]);
+        ctx.markov_transitions = vec![
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 10 },
+        ];
 
         let candidates = vec![
             // Same repo/cwd, recent - would normally rank high
@@ -464,28 +482,6 @@ mod tests {
         // Markov boost (2.5) should push cargo run above cargo build despite lower cwd/recency
         let run_score = results.iter().find(|r| r.command == "cargo run").unwrap();
         assert!(run_score.score_breakdown["markov"] > 0.0);
-    }
-
-    #[test]
-    fn test_transitions_to_map() {
-        use crate::storage::Transition;
-        let transitions = vec![
-            Transition {
-                from_command: "git add .".to_string(),
-                to_command: "git commit".to_string(),
-                count: 15,
-            },
-            Transition {
-                from_command: "git add .".to_string(),
-                to_command: "git status".to_string(),
-                count: 5,
-            },
-        ];
-
-        let map = super::transitions_to_map(&transitions);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map["git commit"], 15);
-        assert_eq!(map["git status"], 5);
     }
 
     fn make_candidate_with_embedding(

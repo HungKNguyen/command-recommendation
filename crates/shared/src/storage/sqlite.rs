@@ -100,10 +100,11 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS transitions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 repo TEXT NOT NULL,
+                cwd TEXT NOT NULL DEFAULT '',
                 from_command TEXT NOT NULL,
                 to_command TEXT NOT NULL,
                 count INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(repo, from_command, to_command)
+                UNIQUE(repo, cwd, from_command, to_command)
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS commands_fts USING fts5(
@@ -595,11 +596,13 @@ impl HistoryStore for SqliteStore {
     async fn record_transition(
         &self,
         repo: &str,
+        cwd: &str,
         from_command: &str,
         to_command: &str,
     ) -> Result<(), StorageError> {
         let conn = self.conn.clone();
         let repo = repo.to_string();
+        let cwd = cwd.to_string();
         let from_command = from_command.to_string();
         let to_command = to_command.to_string();
 
@@ -608,11 +611,11 @@ impl HistoryStore for SqliteStore {
                 StorageError::Database(format!("lock poisoned: {e}"))
             })?;
             conn.execute(
-                "INSERT INTO transitions (repo, from_command, to_command, count)
-                 VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(repo, from_command, to_command)
+                "INSERT INTO transitions (repo, cwd, from_command, to_command, count)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(repo, cwd, from_command, to_command)
                  DO UPDATE SET count = count + 1",
-                params![repo, from_command, to_command],
+                params![repo, cwd, from_command, to_command],
             )
             .map_err(map_db_err)?;
             Ok(())
@@ -637,7 +640,7 @@ impl HistoryStore for SqliteStore {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT from_command, to_command, count
+                    "SELECT from_command, to_command, cwd, count
                      FROM transitions
                      WHERE repo = ?1 AND from_command = ?2
                      ORDER BY count DESC",
@@ -649,7 +652,8 @@ impl HistoryStore for SqliteStore {
                     Ok(Transition {
                         from_command: row.get(0)?,
                         to_command: row.get(1)?,
-                        count: row.get(2)?,
+                        cwd: row.get(2)?,
+                        count: row.get(3)?,
                     })
                 })
                 .map_err(map_db_err)?;
@@ -810,15 +814,15 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
 
         store
-            .record_transition("/project", "cargo build", "cargo test")
+            .record_transition("/project", "/project/src", "cargo build", "cargo test")
             .await
             .unwrap();
         store
-            .record_transition("/project", "cargo build", "cargo test")
+            .record_transition("/project", "/project/src", "cargo build", "cargo test")
             .await
             .unwrap();
         store
-            .record_transition("/project", "cargo build", "cargo run")
+            .record_transition("/project", "/project/src", "cargo build", "cargo run")
             .await
             .unwrap();
 
@@ -924,7 +928,7 @@ mod tests {
         // Record the same transition 10 times
         for _ in 0..10 {
             store
-                .record_transition("/repo", "git status", "git add .")
+                .record_transition("/repo", "/repo/src", "git status", "git add .")
                 .await
                 .unwrap();
         }
@@ -938,8 +942,8 @@ mod tests {
     async fn test_transitions_repo_isolation() {
         let store = SqliteStore::open_in_memory().unwrap();
 
-        store.record_transition("/repo-a", "make", "make test").await.unwrap();
-        store.record_transition("/repo-b", "make", "make deploy").await.unwrap();
+        store.record_transition("/repo-a", "/repo-a", "make", "make test").await.unwrap();
+        store.record_transition("/repo-b", "/repo-b", "make", "make deploy").await.unwrap();
 
         let t_a = store.get_transitions("/repo-a", "make").await.unwrap();
         assert_eq!(t_a.len(), 1);
@@ -956,12 +960,12 @@ mod tests {
 
         // "git status" -> "git add" 5x, "git diff" 3x, "git stash" 1x
         for _ in 0..5 {
-            store.record_transition("/repo", "git status", "git add").await.unwrap();
+            store.record_transition("/repo", "/repo/src", "git status", "git add").await.unwrap();
         }
         for _ in 0..3 {
-            store.record_transition("/repo", "git status", "git diff").await.unwrap();
+            store.record_transition("/repo", "/repo/src", "git status", "git diff").await.unwrap();
         }
-        store.record_transition("/repo", "git status", "git stash").await.unwrap();
+        store.record_transition("/repo", "/repo/src", "git status", "git stash").await.unwrap();
 
         let transitions = store.get_transitions("/repo", "git status").await.unwrap();
         assert_eq!(transitions.len(), 3);

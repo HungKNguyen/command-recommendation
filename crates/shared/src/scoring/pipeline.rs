@@ -38,7 +38,7 @@ pub struct PipelineScoredResult {
 /// Build the common scoring stages that are appended after retrieval + grouping.
 /// Assumes the documents at this point have fields:
 ///   command, cwd, repo, timestamp, exit_code, session_id, frequency
-fn build_scoring_stages(ctx: &PipelineContext, total_transition_count: i64) -> Vec<Document> {
+fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> Vec<Document> {
     let w = &ctx.weights;
     let now_ms = ctx.now.timestamp_millis();
     let half_life = w.recency_half_life_hours.max(0.01);
@@ -165,9 +165,14 @@ fn build_scoring_stages(ctx: &PipelineContext, total_transition_count: i64) -> V
 
     stages.push(doc! { "$addFields": add_fields });
 
-    // -- Markov: $lookup to transitions --
+    // -- Markov: $lookup to transitions with Bayesian cwd blending --
+    // Formula: α * (c/C) + (1-α) * (r/R) where α = C/R
+    // R = repo_total, C = cwd_total, r = repo_count for candidate, c = cwd_count for candidate
     if let Some(ref prev_cmd) = ctx.previous_command {
         let repo_str = ctx.current_repo.as_deref().unwrap_or("");
+        let current_cwd = &ctx.current_cwd;
+
+        // Lookup ALL transitions for (repo, from_command) — not filtered by to_command or cwd
         stages.push(doc! {
             "$lookup": {
                 "from": "transitions",
@@ -175,30 +180,73 @@ fn build_scoring_stages(ctx: &PipelineContext, total_transition_count: i64) -> V
                 "pipeline": [
                     { "$match": { "$expr": { "$and": [
                         { "$eq": ["$repo", repo_str] },
-                        { "$eq": ["$from_command", prev_cmd.as_str()] },
-                        { "$eq": ["$to_command", "$$cmd"] }
+                        { "$eq": ["$from_command", prev_cmd.as_str()] }
                     ] } } }
                 ],
-                "as": "transition_match"
+                "as": "all_transitions"
             }
         });
 
-        let total = if total_transition_count > 0 {
-            total_transition_count as f64
-        } else {
-            1.0
-        };
-
+        // Compute blended markov score using Bayesian shrinkage
         stages.push(doc! {
             "$addFields": {
                 "markov": {
-                    "$cond": {
-                        "if": { "$gt": [{ "$size": "$transition_match" }, 0] },
-                        "then": { "$divide": [
-                            { "$arrayElemAt": ["$transition_match.count", 0] },
-                            total
-                        ] },
-                        "else": 0.0
+                    "$let": {
+                        "vars": {
+                            // R = sum of all transition counts (all cwds, all to_commands)
+                            "repo_total": { "$sum": "$all_transitions.count" },
+                            // C = sum of transition counts from current cwd only
+                            "cwd_total": { "$sum": { "$map": {
+                                "input": { "$filter": {
+                                    "input": "$all_transitions", "as": "t",
+                                    "cond": { "$eq": ["$$t.cwd", current_cwd] }
+                                } },
+                                "as": "t", "in": "$$t.count"
+                            } } },
+                            // r = count to this candidate across all cwds
+                            "repo_count": { "$sum": { "$map": {
+                                "input": { "$filter": {
+                                    "input": "$all_transitions", "as": "t",
+                                    "cond": { "$eq": ["$$t.to_command", "$$cmd"] }
+                                } },
+                                "as": "t", "in": "$$t.count"
+                            } } },
+                            // c = count to this candidate from current cwd
+                            "cwd_count": { "$sum": { "$map": {
+                                "input": { "$filter": {
+                                    "input": "$all_transitions", "as": "t",
+                                    "cond": { "$and": [
+                                        { "$eq": ["$$t.to_command", "$$cmd"] },
+                                        { "$eq": ["$$t.cwd", current_cwd] }
+                                    ] }
+                                } },
+                                "as": "t", "in": "$$t.count"
+                            } } }
+                        },
+                        "in": {
+                            "$cond": {
+                                "if": { "$eq": ["$$repo_total", 0] },
+                                "then": 0.0,
+                                "else": {
+                                    "$add": [
+                                        // alpha * cwd_prob
+                                        { "$multiply": [
+                                            { "$divide": ["$$cwd_total", "$$repo_total"] },
+                                            { "$cond": {
+                                                "if": { "$eq": ["$$cwd_total", 0] },
+                                                "then": 0.0,
+                                                "else": { "$divide": ["$$cwd_count", "$$cwd_total"] }
+                                            } }
+                                        ] },
+                                        // (1 - alpha) * repo_prob
+                                        { "$multiply": [
+                                            { "$subtract": [1.0, { "$divide": ["$$cwd_total", "$$repo_total"] }] },
+                                            { "$divide": ["$$repo_count", "$$repo_total"] }
+                                        ] }
+                                    ]
+                                }
+                            }
+                        }
                     }
                 }
             }

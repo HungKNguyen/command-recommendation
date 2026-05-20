@@ -20,7 +20,7 @@ pub use ipc::{
 pub use storage::mongodb::MongoDbStore;
 #[cfg(feature = "mongo-pipeline")]
 pub use scoring::pipeline::{PipelineContext, PipelineScoredResult};
-pub use scoring::{score_candidates, transitions_to_map, ScoringContext};
+pub use scoring::{score_candidates, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};
 pub use storage::sqlite::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};

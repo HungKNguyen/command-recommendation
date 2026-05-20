@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use command_rec_shared::{
-    score_candidates, transitions_to_map, BackendChoice, CommandCandidate, Config, HistoryStore,
+    score_candidates, BackendChoice, CommandCandidate, Config, HistoryStore,
     MongoDbStore, ScoringContext, ScoringWeights, SearchDebugInfo, SearchQuery, SqliteStore,
+    Transition,
 };
 
 struct AppState {
@@ -27,7 +28,7 @@ struct AppState {
 
 struct CachedSearch {
     candidates: Vec<CommandCandidate>,
-    markov_transitions: HashMap<String, u64>,
+    markov_transitions: Vec<Transition>,
     query_text: String,
     current_repo: Option<String>,
     current_cwd: String,
@@ -186,17 +187,16 @@ async fn handle_search(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Fetch Markov transitions
-    let markov_transitions = if let Some(ref prev_cmd) = params.previous_command {
+    // Fetch Markov transitions (all cwds — scorer handles blending)
+    let markov_transitions: Vec<Transition> = if let Some(ref prev_cmd) = params.previous_command {
         let r = repo.as_deref().unwrap_or("");
         state
             .store
             .get_transitions(r, prev_cmd)
             .await
-            .map(|t| transitions_to_map(&t))
             .unwrap_or_default()
     } else {
-        HashMap::new()
+        Vec::new()
     };
 
     let weights = state.config.scoring.clone();

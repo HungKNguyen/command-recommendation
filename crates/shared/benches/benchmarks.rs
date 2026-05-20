@@ -6,7 +6,7 @@ use chrono::Utc;
 use command_rec_shared::config::ScoringWeights;
 use command_rec_shared::scoring::{fuzzy_match_score, score_candidates, ScoringContext};
 use command_rec_shared::SqliteStore;
-use command_rec_shared::storage::HistoryStore;
+use command_rec_shared::storage::{HistoryStore, Transition};
 use command_rec_shared::types::{Command, CommandCandidate, SearchQuery};
 
 /// Generate a unique database name with timestamp + random suffix to avoid
@@ -166,17 +166,18 @@ fn generate_candidates(n: usize) -> Vec<CommandCandidate> {
 }
 
 fn scoring_context(query: &str) -> ScoringContext {
+    let cwd = "/home/user/projects/my-project/src".to_string();
     ScoringContext {
         current_repo: Some("my-project".to_string()),
-        current_cwd: "/home/user/projects/my-project/src".to_string(),
+        current_cwd: cwd.clone(),
         query: query.to_string(),
         now: Utc::now(),
-        markov_transitions: HashMap::from([
-            ("cargo test".to_string(), 8),
-            ("cargo run".to_string(), 3),
-            ("git commit -m 'wip'".to_string(), 5),
-            ("cargo clippy".to_string(), 2),
-        ]),
+        markov_transitions: vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: cwd.clone(), count: 8 },
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: cwd.clone(), count: 3 },
+            Transition { from_command: "prev".into(), to_command: "git commit -m 'wip'".into(), cwd: cwd.clone(), count: 5 },
+            Transition { from_command: "prev".into(), to_command: "cargo clippy".into(), cwd, count: 2 },
+        ],
         weights: ScoringWeights::default(),
     }
 }
@@ -378,17 +379,18 @@ fn bench_search_and_score(c: &mut Criterion) {
         ("semantic_only", "list running processes"),
     ];
 
+    let bench_cwd = "/home/user/projects/my-project/src".to_string();
     let ctx = ScoringContext {
         current_repo: Some("my-project".to_string()),
-        current_cwd: "/home/user/projects/my-project/src".to_string(),
+        current_cwd: bench_cwd.clone(),
         query: "cargo".to_string(), // overridden per query below
         now: Utc::now(),
-        markov_transitions: HashMap::from([
-            ("cargo test".to_string(), 8),
-            ("cargo build".to_string(), 5),
-            ("git commit -m 'wip'".to_string(), 4),
-            ("cargo run".to_string(), 2),
-        ]),
+        markov_transitions: vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: bench_cwd.clone(), count: 8 },
+            Transition { from_command: "prev".into(), to_command: "cargo build".into(), cwd: bench_cwd.clone(), count: 5 },
+            Transition { from_command: "prev".into(), to_command: "git commit -m 'wip'".into(), cwd: bench_cwd.clone(), count: 4 },
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: bench_cwd, count: 2 },
+        ],
         weights: ScoringWeights::default(),
     };
 
@@ -433,7 +435,7 @@ fn bench_record_transition(c: &mut Criterion) {
         b.iter(|| {
             let from = format!("cmd-from-{}", i % 50);
             let to = format!("cmd-to-{}", i % 50);
-            rt.block_on(store.record_transition("repo", &from, &to))
+            rt.block_on(store.record_transition("repo", "/repo/src", &from, &to))
                 .unwrap();
             i += 1;
         });
@@ -555,7 +557,7 @@ fn bench_mongodb(c: &mut Criterion) {
             b.iter(|| {
                 let from = format!("cmd-from-{}", j % 50);
                 let to = format!("cmd-to-{}", j % 50);
-                rt.block_on(write_store.record_transition("repo", &from, &to))
+                rt.block_on(write_store.record_transition("repo", "/repo/src", &from, &to))
                     .unwrap();
                 j += 1;
             });
@@ -633,7 +635,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
     ];
     for (from, to, count) in &transition_pairs {
         for _ in 0..*count {
-            rt.block_on(store.record_transition("my-project", from, to)).unwrap();
+            rt.block_on(store.record_transition("my-project", "/home/user/projects/my-project", from, to)).unwrap();
         }
     }
 

@@ -271,58 +271,62 @@ fn fuzzy_match_score(query: &str, command: &str) -> f64 {
 
 ## Signal 6: Markov Chain (Command Sequence)
 
-**In English:** "Given the command I *just* ran, what do people usually run next?"
+**In English:** "Given the command I *just* ran, what do I usually run next — especially in this directory?"
 
-This is the "workflow memory." Every time you run command A followed by command B, the system records that transition. Over time, it builds a probability table per repo:
+This is the "workflow memory." Every time you run command A followed by command B, the system records that transition scoped to `(repo, cwd)`. Over time, it builds probability tables per repository and per directory:
 
 ```
-git add .  →  git commit (75%)
-git add .  →  git status (20%)
-git add .  →  git diff   (5%)
+repo: my-project, cwd: /my-project/frontend
+  npm install  →  npm run dev  (80%)
+  npm install  →  npm test     (20%)
+
+repo: my-project, cwd: /my-project/backend
+  npm install  →  npm start    (60%)
+  npm install  →  npm test     (40%)
 ```
 
-If your previous command was `git add .` and `git commit` is in the candidate list, it gets a markov score of 0.75.
+The transitions are stored in a `transitions` table with `(repo, cwd, from_command, to_command, count)` and a unique constraint. The daemon tracks the previous command per session so it doesn't create cross-session transitions.
 
-The transitions are stored in a `transitions` table with `(repo, from_command, to_command, count)` and a unique constraint. The daemon tracks the previous command per session so it doesn't create cross-session transitions (your morning's `git commit` doesn't link to your afternoon's `cargo build` in a different terminal).
+### Bayesian Blending of CWD and Repo Probabilities
+
+Rather than hard-filtering by `cwd`, the scorer **blends** directory-specific and repo-wide probabilities using Bayesian shrinkage:
+
+```
+α = C / R                                      (confidence in cwd-specific data)
+markov_score = α × (c / C) + (1 - α) × (r / R)
+```
+
+Where:
+- `R` = total transitions from the previous command in this repo (all cwds)
+- `C` = total transitions from the previous command in this repo AND this cwd
+- `r` = transitions to this candidate across all cwds in the repo
+- `c` = transitions to this candidate from this specific cwd
+
+**How it behaves:**
+- **New directory** (C = 0): α = 0 → pure repo-level probability `r/R`
+- **Established directory** (C ≈ R): α ≈ 1 → mostly cwd-specific probability `c/C`
+- **Smooth transition** — no abrupt cutoffs as data accumulates
 
 **Default weight:** 2.5 (second strongest signal)
 
 ```rust
-let markov_score = if context.markov_transitions.is_empty() {
-    0.0
-} else {
-    let total_count: u64 = context.markov_transitions.values().sum();
-    if total_count > 0 {
-        let count = context
-            .markov_transitions
-            .get(&candidate.command.command)
-            .copied()
-            .unwrap_or(0);
-        count as f64 / total_count as f64
-    } else {
-        0.0
-    }
-};
-breakdown.insert("markov".to_string(), markov_score * w.markov_weight);
-```
+// crates/shared/src/scoring/mod.rs — score_single()
 
-The transition data is loaded in the daemon before scoring begins:
+let repo_total: u64 = context.markov_transitions.iter().map(|t| t.count).sum();
+let cwd_total: u64 = context.markov_transitions.iter()
+    .filter(|t| t.cwd == *current_cwd)
+    .map(|t| t.count).sum();
+let repo_count: u64 = context.markov_transitions.iter()
+    .filter(|t| t.to_command == *cmd)
+    .map(|t| t.count).sum();
+let cwd_count: u64 = context.markov_transitions.iter()
+    .filter(|t| t.to_command == *cmd && t.cwd == *current_cwd)
+    .map(|t| t.count).sum();
 
-```rust
-// crates/daemon/src/main.rs — handle_search_request()
-
-let markov_transitions = if let Some(ref prev_cmd) = previous_command {
-    let repo = current_repo.as_deref().unwrap_or("");
-    match store.get_transitions(repo, prev_cmd).await {
-        Ok(transitions) => transitions_to_map(&transitions),
-        Err(e) => {
-            tracing::warn!("Failed to get Markov transitions: {e}");
-            std::collections::HashMap::new()
-        }
-    }
-} else {
-    std::collections::HashMap::new()
-};
+let alpha = cwd_total as f64 / repo_total as f64;
+let repo_prob = repo_count as f64 / repo_total as f64;
+let cwd_prob = if cwd_total > 0 { cwd_count as f64 / cwd_total as f64 } else { 0.0 };
+let markov_score = alpha * cwd_prob + (1.0 - alpha) * repo_prob;
 ```
 
 If there's no previous command (e.g., first command in a session, or the shell plugin didn't send it), the markov score is 0 for all candidates.

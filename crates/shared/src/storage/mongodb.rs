@@ -95,7 +95,7 @@ impl MongoDbStore {
         // Transitions indexes
         let transition_indexes = vec![
             IndexModel::builder()
-                .keys(doc! { "repo": 1, "from_command": 1, "to_command": 1 })
+                .keys(doc! { "repo": 1, "cwd": 1, "from_command": 1, "to_command": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder()
@@ -442,11 +442,13 @@ impl HistoryStore for MongoDbStore {
     async fn record_transition(
         &self,
         repo: &str,
+        cwd: &str,
         from_command: &str,
         to_command: &str,
     ) -> Result<(), StorageError> {
         let filter = doc! {
             "repo": repo,
+            "cwd": cwd,
             "from_command": from_command,
             "to_command": to_command,
         };
@@ -454,6 +456,7 @@ impl HistoryStore for MongoDbStore {
             "$inc": { "count": 1_i64 },
             "$setOnInsert": {
                 "repo": repo,
+                "cwd": cwd,
                 "from_command": from_command,
                 "to_command": to_command,
             }
@@ -495,6 +498,7 @@ impl HistoryStore for MongoDbStore {
             transitions.push(Transition {
                 from_command: doc.get_str("from_command").map_err(map_db_err)?.to_string(),
                 to_command: doc.get_str("to_command").map_err(map_db_err)?.to_string(),
+                cwd: doc.get_str("cwd").unwrap_or("").to_string(),
                 count: doc.get_i64("count").map_err(map_db_err)? as u64,
             });
         }

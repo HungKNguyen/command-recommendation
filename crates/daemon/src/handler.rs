@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use command_rec_shared::{
-    score_candidates, transitions_to_map, Command, IpcRequest, IpcResponse, Recommendation,
+    score_candidates, Command, IpcRequest, IpcResponse, Recommendation,
     ScoringContext, SearchQuery,
 };
 use tokio::sync::Mutex;
@@ -77,8 +77,9 @@ async fn handle_capture_command(
     let mut tracker = session_tracker.lock().await;
     if let Some(prev_command) = tracker.get(&capture.session_id) {
         let repo = capture.repo.as_deref().unwrap_or("");
+        let cwd = &capture.cwd;
         if let Err(e) = store
-            .record_transition(repo, prev_command, &capture.command)
+            .record_transition(repo, cwd, prev_command, &capture.command)
             .await
         {
             tracing::warn!("Failed to record transition: {e}");
@@ -112,14 +113,14 @@ pub async fn handle_search_request(
     let markov_transitions = if let Some(ref prev_cmd) = previous_command {
         let repo = current_repo.as_deref().unwrap_or("");
         match store.get_transitions(repo, prev_cmd).await {
-            Ok(transitions) => transitions_to_map(&transitions),
+            Ok(transitions) => transitions,
             Err(e) => {
                 tracing::warn!("Failed to get Markov transitions: {e}");
-                HashMap::new()
+                Vec::new()
             }
         }
     } else {
-        HashMap::new()
+        Vec::new()
     };
 
     match store.search_commands(&query).await {

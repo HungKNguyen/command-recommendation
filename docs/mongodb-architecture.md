@@ -49,7 +49,8 @@ MongoDB (commands + transitions collections)
                         │                                     │
                         │  transitions collection             │
                         │  └─ Unique compound index           │
-                        │     (repo, from_command, to_command) │
+                        │     (repo, cwd, from_command,        │
+                        │      to_command)                     │
                         └─────────────────────────────────────┘
 ```
 
@@ -86,14 +87,15 @@ Each document represents a single executed shell command:
 
 ### `transitions` Collection
 
-Each document represents an observed command sequence (Markov chain transition):
+Each document represents an observed command sequence (Markov chain transition), scoped to a repository and working directory:
 
 ```json
 {
   "_id": ObjectId("..."),
   "repo": "/Users/admin/projects/my-app",
-  "from_command": "git add .",
-  "to_command": "git commit -m 'fix'",
+  "cwd": "/Users/admin/projects/my-app/frontend",
+  "from_command": "npm install",
+  "to_command": "npm run dev",
   "count": 15
 }
 ```
@@ -101,9 +103,12 @@ Each document represents an observed command sequence (Markov chain transition):
 | Field | Type | Description |
 |-------|------|-------------|
 | `repo` | string | Git repository where the transition was observed |
+| `cwd` | string | Working directory where the transition was observed |
 | `from_command` | string | The command that was executed first |
 | `to_command` | string | The command that followed |
 | `count` | int64 | Number of times this transition was observed |
+
+Transitions are scoped to `(repo, cwd)` for directory-specific workflow patterns. The scoring engine queries all transitions for a `(repo, from_command)` pair and uses **Bayesian blending** to combine cwd-specific and repo-level probabilities: `α × P(cwd) + (1-α) × P(repo)` where `α = cwd_total / repo_total`. This means a new directory gracefully falls back to repo-level patterns, while an established directory uses its own specific data.
 
 ### Indexes
 
@@ -137,10 +142,10 @@ Each document represents an observed command sequence (Markov chain transition):
 **transitions collection:**
 
 ```javascript
-// Unique constraint for upsert (prevents duplicates)
-{ "repo": 1, "from_command": 1, "to_command": 1 }  // unique
+// Unique constraint for upsert (prevents duplicates, scoped to repo + cwd)
+{ "repo": 1, "cwd": 1, "from_command": 1, "to_command": 1 }  // unique
 
-// Query index for transition lookups
+// Query index for transition lookups (returns all cwds for blending)
 { "repo": 1, "from_command": 1 }
 ```
 

@@ -15,12 +15,15 @@ pub enum StorageError {
 }
 
 /// Transition record representing a from_command -> to_command pair with a count.
+/// Scoped to a `(repo, cwd)` pair for directory-specific workflow patterns.
 #[derive(Debug, Clone)]
 pub struct Transition {
     /// The command that was executed before.
     pub from_command: String,
     /// The command that followed.
     pub to_command: String,
+    /// Working directory where this transition was observed.
+    pub cwd: String,
     /// Number of times this transition has been observed.
     pub count: u64,
 }
@@ -41,15 +44,18 @@ pub trait HistoryStore: Send + Sync {
     /// Get all commands for a given session, ordered by timestamp.
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError>;
 
-    /// Record a transition from one command to another within a repo.
+    /// Record a transition from one command to another within a repo and cwd.
     async fn record_transition(
         &self,
         repo: &str,
+        cwd: &str,
         from_command: &str,
         to_command: &str,
     ) -> Result<(), StorageError>;
 
-    /// Get all known transitions from a given command in a repo.
+    /// Get all known transitions from a given command in a repo (across all cwds).
+    /// Returns transitions from all cwds so the scorer can blend cwd-specific
+    /// and repo-level probabilities.
     async fn get_transitions(
         &self,
         repo: &str,
