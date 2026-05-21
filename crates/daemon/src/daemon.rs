@@ -1,6 +1,7 @@
 //! Daemon runtime — socket server, connection handling, background tasks.
 
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use command_rec_shared::{BackendChoice, Config, IpcRequest, IpcResponse};
@@ -101,6 +102,13 @@ async fn async_daemon(config: Config) {
             return;
         }
     };
+    // Restrict socket to owner-only so other local users cannot connect.
+    if let Err(e) = std::fs::set_permissions(
+        socket_path,
+        std::fs::Permissions::from_mode(0o600),
+    ) {
+        tracing::warn!("Failed to set socket permissions: {e}");
+    }
     tracing::info!("Listening on {}", socket_path.display());
 
     // Spawn background prune task if retention is configured

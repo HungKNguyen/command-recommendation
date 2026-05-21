@@ -53,6 +53,8 @@ set -g _command_rec_exit_code 0
 # Escape a string for safe inclusion in JSON.
 function _command_rec_json_escape
     set -l s "$argv[1]"
+    # Strip raw control characters (U+0000–U+001F except the ones we handle below).
+    set s (string replace -ra '[\x00-\x1f]' '' -- "$s")
     set s (string replace -a '\\' '\\\\' -- "$s")
     set s (string replace -a '"' '\\"' -- "$s")
     set s (string replace -a \n '\\n' -- "$s")
@@ -505,15 +507,13 @@ set -g _COMMAND_REC_FISH_MAX_PREDICTION_CHOICES 9
 # Uses fish string operations for speed (< 1ms, no external process).
 function _command_rec_parse_predict_response
     set -l response "$argv[1]"
-
-    # Quick check for correct response type
     string match -q '*"PredictNextResponse"*' -- "$response"; or return
-
-    # Extract "command":"..." values using string operations
-    set -l remaining "$response"
-    while string match -q '*"command":"*' -- "$remaining"
-        set remaining (string replace -r '.*?"command":"' '' -- "$remaining")
-        set -l cmd (string replace -r '".*' '' -- "$remaining")
+    set -l placeholder \x01
+    set -l work (string replace -a '\\"' "$placeholder" -- "$response")
+    while string match -q '*"command":"*' -- "$work"
+        set work (string replace -r '.*?"command":"' '' -- "$work")
+        set -l cmd (string replace -r '".*' '' -- "$work")
+        set cmd (string replace -a "$placeholder" '"' -- "$cmd")
         test -n "$cmd"; and echo "$cmd"
     end
 end
@@ -595,15 +595,17 @@ function _command_rec_load_debounce_ms
 end
 set -g COMMAND_REC_DEBOUNCE_MS (_command_rec_load_debounce_ms)
 
-# Parse the first command from a SearchResponse (fast, shell-native).
+# Parse the first command from a SearchResponse.
 function _command_rec_parse_first_suggestion
     set -l response "$argv[1]"
     string match -q '*"SearchResponse"*' -- "$response"; or return
-    if string match -q '*"command":"*' -- "$response"
-        set -l work (string replace -r '.*?"command":"' '' -- "$response")
-        set -l cmd (string replace -r '".*' '' -- "$work")
-        test -n "$cmd"; and echo -n "$cmd"
-    end
+    string match -q '*"command":"*' -- "$response"; or return
+    set -l placeholder \x01
+    set -l work (string replace -r '.*?"command":"' '' -- "$response")
+    set work (string replace -a '\\"' "$placeholder" -- "$work")
+    set -l cmd (string replace -r '".*' '' -- "$work")
+    set cmd (string replace -a "$placeholder" '"' -- "$cmd")
+    test -n "$cmd"; and echo -n "$cmd"
 end
 
 # Query daemon for prefix match.

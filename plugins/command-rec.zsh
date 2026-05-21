@@ -119,6 +119,8 @@ _command_rec_timestamp() {
 # Escape a string for safe inclusion in JSON.
 _command_rec_json_escape() {
     local s="$1"
+    # Strip raw control characters (U+0000–U+001F except the ones we handle below).
+    s="${s//[[:cntrl:]]/}"
     s="${s//\\/\\\\}"     # backslash
     s="${s//\"/\\\"}"     # double quote
     s="${s//$'\n'/\\n}"   # newline
@@ -523,14 +525,15 @@ typeset -ga _command_rec_predictions=()
 typeset -gi _COMMAND_REC_MAX_PREDICTION_CHOICES=9
 
 # Parse PredictNextResponse JSON, outputting one command per line.
-# Uses shell parameter expansion for speed (< 1ms, no external process).
 _command_rec_parse_predict_response() {
     local response="$1"
     [[ "$response" == *'"PredictNextResponse"'* ]] || return
-    local work="$response"
+    local placeholder=$'\x01'
+    local work="${response//\\\"/${placeholder}}"    # replace \" with placeholder
     while [[ "$work" == *'"command":"'* ]]; do
         work="${work#*\"command\":\"}"
         local cmd="${work%%\"*}"
+        cmd="${cmd//${placeholder}/\"}"              # restore " chars
         [[ -n "$cmd" ]] && printf '%s\n' "$cmd"
     done
 }
@@ -642,15 +645,17 @@ _command_rec_now_ms() {
     fi
 }
 
-# Parse the first command from a SearchResponse (fast, shell-native).
+# Parse the first command from a SearchResponse.
 _command_rec_parse_first_suggestion() {
     local response="$1"
     [[ "$response" == *'"SearchResponse"'* ]] || return
-    if [[ "$response" == *'"command":"'* ]]; then
-        local work="${response#*\"command\":\"}"
-        local cmd="${work%%\"*}"
-        [[ -n "$cmd" ]] && printf '%s' "$cmd"
-    fi
+    [[ "$response" == *'"command":"'* ]] || return
+    local placeholder=$'\x01'
+    local work="${response#*\"command\":\"}"
+    work="${work//\\\"/${placeholder}}"              # replace \" with placeholder
+    local cmd="${work%%\"*}"
+    cmd="${cmd//${placeholder}/\"}"                  # restore " chars
+    [[ -n "$cmd" ]] && printf '%s' "$cmd"
 }
 
 # Query daemon for prefix match and set _command_rec_prefix_suggestion.

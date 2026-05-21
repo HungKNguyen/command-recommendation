@@ -38,6 +38,12 @@ impl SqliteStore {
         let conn = Connection::open(path)
             .map_err(|e| StorageError::Connection(format!("failed to open SQLite db: {e}")))?;
 
+        // Restrict DB file to owner-only so other local users cannot read history.
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("Failed to set database file permissions: {e}");
+        }
+
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             #[cfg(feature = "neural-embeddings")]

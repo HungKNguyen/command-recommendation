@@ -10,6 +10,13 @@ use tokio::sync::Mutex;
 
 use command_rec_shared::validate_session_id;
 
+const MAX_COMMAND_LEN: usize = 8192;
+const MAX_PATH_LEN: usize = 4096;
+const MAX_SESSION_ID_LEN: usize = 256;
+const MAX_LIMIT: usize = 200;
+const MAX_POOL_SIZE: usize = 2000;
+const MAX_SESSION_TRACKER_ENTRIES: usize = 10_000;
+
 /// Tracks the previous command per session for Markov transition recording.
 pub type SessionTracker = Arc<Mutex<HashMap<String, String>>>;
 
@@ -56,6 +63,18 @@ async fn handle_capture_command(
             message: format!("invalid session_id: {e}"),
         };
     }
+    if command.session_id.len() > MAX_SESSION_ID_LEN {
+        return IpcResponse::Error { message: "session_id too long".into() };
+    }
+    if command.command.len() > MAX_COMMAND_LEN {
+        return IpcResponse::Error { message: "command too long".into() };
+    }
+    if command.cwd.len() > MAX_PATH_LEN {
+        return IpcResponse::Error { message: "cwd too long".into() };
+    }
+    if command.repo.as_deref().unwrap_or("").len() > MAX_PATH_LEN {
+        return IpcResponse::Error { message: "repo too long".into() };
+    }
 
     if let Err(e) = store.save_command(&command).await {
         tracing::error!("Failed to save command: {e}");
@@ -76,6 +95,12 @@ async fn handle_capture_command(
         }
     }
 
+    // Evict oldest entry if the tracker has grown too large.
+    if tracker.len() >= MAX_SESSION_TRACKER_ENTRIES {
+        if let Some(key) = tracker.keys().next().cloned() {
+            tracker.remove(&key);
+        }
+    }
     tracker.insert(command.session_id.clone(), command.command.clone());
 
     IpcResponse::Ack
@@ -86,8 +111,12 @@ pub async fn handle_search_request(
     store: &Arc<dyn command_rec_shared::HistoryStore>,
     scoring_weights: &command_rec_shared::ScoringWeights,
 ) -> IpcResponse {
-    let pool_size = query.candidate_pool_size.unwrap_or(scoring_weights.candidate_pool_size);
+    let pool_size = query
+        .candidate_pool_size
+        .unwrap_or(scoring_weights.candidate_pool_size)
+        .min(MAX_POOL_SIZE);
     query.candidate_pool_size = Some(pool_size);
+    query.limit = query.limit.min(MAX_LIMIT);
 
     let query_text = query.query.clone();
     let current_repo = query.repo.clone();

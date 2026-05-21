@@ -479,7 +479,7 @@ pub fn run(config: Config, port: u16) {
             r.with_state(state)
         };
 
-        let addr = format!("0.0.0.0:{port}");
+        let addr = format!("127.0.0.1:{port}");
         println!("Debug server running at http://localhost:{port}");
         println!("Press Ctrl+C to stop.");
 
