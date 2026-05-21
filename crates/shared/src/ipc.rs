@@ -92,6 +92,7 @@ mod tests {
             previous_command: Some("git status".to_string()),
             limit: 10,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
@@ -242,6 +243,7 @@ mod tests {
                 previous_command: None,
                 limit: 5,
                 candidate_pool_size: None,
+            prefix_only: false,
             }),
         ];
 

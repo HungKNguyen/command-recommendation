@@ -179,6 +179,7 @@ async fn handle_search(
         previous_command: params.previous_command.clone(),
         limit: params.limit,
         candidate_pool_size: Some(state.config.scoring.candidate_pool_size),
+        prefix_only: false,
     };
 
     let (candidates, debug_info) = state

@@ -625,7 +625,7 @@ function _command_rec_prefix_search
         set repo_json "\"$escaped_repo\""
     end
 
-    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1}"
+    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1,\"prefix_only\":true}"
 
     set -l response (_command_rec_query "$request")
     test -z "$response"; and return

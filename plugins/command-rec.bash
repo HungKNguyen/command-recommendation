@@ -678,7 +678,7 @@ _command_rec_prefix_search() {
         repo_json="\"$escaped_repo\""
     fi
 
-    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1}"
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1,\"prefix_only\":true}"
 
     local response
     response="$(_command_rec_query "$request")"

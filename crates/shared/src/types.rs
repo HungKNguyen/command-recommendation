@@ -38,6 +38,9 @@ pub struct SearchQuery {
     /// None means use the default from config.
     #[serde(default)]
     pub candidate_pool_size: Option<usize>,
+    /// When true, skip FTS5/embedding search and use a fast LIKE prefix scan instead.
+    #[serde(default)]
+    pub prefix_only: bool,
 }
 
 /// A scored command recommendation.

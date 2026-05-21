@@ -208,6 +208,7 @@ fn make_query(query: &str) -> SearchQuery {
         previous_command: None,
         limit: 10,
         candidate_pool_size: Some(200),
+        prefix_only: false,
     }
 }
 
@@ -659,6 +660,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             weights: weights.clone(),
             limit: 10,
             candidate_pool_size: Some(200),
+        prefix_only: false,
         };
 
         group.bench_function(format!("search/q={query_name}/5000"), |b| {
@@ -679,6 +681,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             weights: weights.clone(),
             limit: 10,
             candidate_pool_size: Some(200),
+        prefix_only: false,
         };
 
         group.bench_function("search/empty_query/5000", |b| {
@@ -704,6 +707,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             weights: weights.clone(),
             limit: 10,
             candidate_pool_size: Some(200),
+        prefix_only: false,
         };
 
         group.bench_function("vs_rust/pipeline/5000", |b| {
@@ -735,6 +739,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             weights: weights.clone(),
             limit: 10,
             candidate_pool_size: Some(200),
+        prefix_only: false,
         };
 
         group.bench_function("search/no_markov/5000", |b| {

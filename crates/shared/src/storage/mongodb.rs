@@ -263,6 +263,54 @@ impl MongoDbStore {
         Ok(results)
     }
 
+    async fn prefix_search(
+        &self,
+        query: &SearchQuery,
+        limit: usize,
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        use futures_util::StreamExt;
+
+        // Escape regex metacharacters so the prefix is treated as a literal string
+        let escaped: String = query.query.chars().flat_map(|c| {
+            if r"\.+*?()[]{}|^$".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        }).collect();
+        let pattern = format!("^{}", escaped);
+        let pipeline = vec![
+            doc! { "$match": { "command": { "$regex": &pattern } } },
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$sum": 1_i64 },
+            }},
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$limit": limit as i64 },
+        ];
+
+        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc_to_command(&doc)?;
+            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("frequency".to_string(), frequency);
+            results.push(CommandCandidate { command, raw_scores });
+        }
+
+        Ok(results)
+    }
+
     /// Fallback text search using MongoDB $text index.
     async fn text_search(
         &self,
@@ -334,6 +382,11 @@ impl HistoryStore for MongoDbStore {
         query: &SearchQuery,
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         let search_limit = query.candidate_pool_size.unwrap_or(200);
+
+        // Prefix-only: fast regex prefix scan, skip text index and embeddings
+        if query.prefix_only {
+            return self.prefix_search(query, search_limit).await;
+        }
 
         // Empty query: return recent commands (no text search needed)
         if query.query.trim().is_empty() {

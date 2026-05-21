@@ -596,6 +596,7 @@ mod tests {
             previous_command: None,
             limit: 5,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let mut msg2 = serde_json::to_string(&req2).unwrap();
         msg2.push('\n');
@@ -807,6 +808,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -841,6 +843,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -869,6 +872,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 
@@ -1130,6 +1134,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: None,
+            prefix_only: false,
         });
         let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
 

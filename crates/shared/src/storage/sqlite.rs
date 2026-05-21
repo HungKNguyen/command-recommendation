@@ -221,6 +221,60 @@ impl SqliteStore {
         Ok(results)
     }
 
+    fn prefix_search(conn: &Connection, query: &SearchQuery, limit: usize) -> Result<Vec<CommandCandidate>, StorageError> {
+        let pattern = format!("{}%", query.query.replace('%', "\\%").replace('_', "\\_"));
+        let sql = "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
+                          latest.exit_code, latest.session_id, sub.freq
+                   FROM (
+                       SELECT command, COUNT(*) as freq, MAX(id) as latest_id
+                       FROM commands
+                       WHERE command LIKE ?1 ESCAPE '\\'
+                       GROUP BY command
+                       ORDER BY MAX(id) DESC
+                       LIMIT ?2
+                   ) sub
+                   JOIN commands latest ON latest.id = sub.latest_id
+                   ORDER BY sub.latest_id DESC";
+
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], |row| {
+                let cmd: String = row.get(0)?;
+                let cwd: String = row.get(1)?;
+                let repo: Option<String> = row.get(2)?;
+                let ts_str: String = row.get(3)?;
+                let exit_code: i32 = row.get(4)?;
+                let session_id: String = row.get(5)?;
+                let freq: i64 = row.get(6)?;
+                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, freq))
+            })
+            .map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, freq) =
+                row.map_err(map_db_err)?;
+            let timestamp: DateTime<Utc> = ts_str
+                .parse()
+                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+            let mut raw_scores = HashMap::new();
+            raw_scores.insert("frequency".to_string(), freq as f64);
+            results.push(CommandCandidate {
+                command: Command {
+                    command: cmd,
+                    cwd,
+                    repo,
+                    timestamp,
+                    exit_code,
+                    session_id,
+                },
+                raw_scores,
+            });
+        }
+
+        Ok(results)
+    }
+
     fn fts5_search(conn: &Connection, query: &SearchQuery, limit: usize) -> Result<Vec<CommandCandidate>, StorageError> {
         let fts_query = query
             .query
@@ -452,6 +506,11 @@ impl HistoryStore for SqliteStore {
             })?;
 
             let search_limit = query.candidate_pool_size.unwrap_or(200);
+
+            // Prefix-only: fast LIKE scan, skip FTS5 and embeddings
+            if query.prefix_only {
+                return SqliteStore::prefix_search(&conn, &query, search_limit);
+            }
 
             // Empty query: return recent commands (no text search needed)
             if query.query.trim().is_empty() {
@@ -863,6 +922,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -891,6 +951,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1002,6 +1063,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1032,6 +1094,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1059,6 +1122,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1085,6 +1149,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1107,6 +1172,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1174,6 +1240,7 @@ mod tests {
             previous_command: None,
             limit: 5,
             candidate_pool_size: Some(15),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1187,6 +1254,7 @@ mod tests {
             previous_command: None,
             limit: 1,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results2 = store.search_commands(&query2).await.unwrap();
@@ -1278,6 +1346,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1322,6 +1391,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1356,6 +1426,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1390,6 +1461,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1433,6 +1505,7 @@ mod tests {
             previous_command: None,
             limit: 10,
             candidate_pool_size: Some(200),
+            prefix_only: false,
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1440,5 +1513,43 @@ mod tests {
         // Should return metadata from the most recent occurrence
         assert_eq!(results[0].command.cwd, "/new");
         assert_eq!(results[0].command.repo.as_deref(), Some("/new"));
+    }
+
+    #[tokio::test]
+    async fn test_prefix_only_search() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for cmd in &["git status", "git commit -m 'test'", "git push", "cargo build", "ls -la"] {
+            store.save_command(&Command {
+                command: cmd.to_string(),
+                cwd: "/repo".to_string(),
+                repo: Some("/repo".to_string()),
+                timestamp: Utc::now(),
+                exit_code: 0,
+                session_id: "s1".to_string(),
+            }).await.unwrap();
+        }
+
+        let query = SearchQuery {
+            query: "git".to_string(),
+            repo: None,
+            cwd: None,
+            previous_command: None,
+            limit: 10,
+            candidate_pool_size: Some(200),
+            prefix_only: true,
+        };
+        let results = store.search_commands(&query).await.unwrap();
+        // Only "git *" commands should match
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.command.command.starts_with("git")));
+
+        // Non-prefix query should return nothing via prefix_only
+        let query2 = SearchQuery {
+            query: "status".to_string(),
+            prefix_only: true,
+            ..query
+        };
+        let results2 = store.search_commands(&query2).await.unwrap();
+        assert!(results2.is_empty());
     }
 }
