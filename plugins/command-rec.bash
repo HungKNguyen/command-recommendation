@@ -141,7 +141,7 @@ _command_rec_prompt_command() {
 
     _command_rec_capturing=1
 
-    _command_rec_ensure_daemon || return
+    [[ -S "$COMMAND_REC_SOCKET" ]] || return
 
     local cwd
     cwd="$(pwd)"
@@ -403,7 +403,7 @@ _command_rec_overlay_render() {
 
 # The function that opens the Ctrl-G overlay (called via bind -x).
 _command_rec_overlay() {
-    _command_rec_ensure_daemon || return
+    [[ -S "$COMMAND_REC_SOCKET" ]] || return
 
     local query=""
     local selected=0
@@ -516,6 +516,7 @@ _command_rec_bind_overlay() {
     bind -x "\"$_crec_bash_key\": _command_rec_overlay"
 }
 [[ "$COMMAND_REC_ENABLE_OVERLAY" == "true" ]] && _command_rec_bind_overlay
+_command_rec_ensure_daemon
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution

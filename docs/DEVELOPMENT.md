@@ -21,6 +21,74 @@ cargo build --features neural-embeddings,accelerate
 cargo build --release --features neural-embeddings
 ```
 
+## Manual installation (without the installer)
+
+For contributors or CI environments where `install.sh` is not appropriate:
+
+**1. Build the release binary**
+
+```bash
+# Standard (no embeddings)
+cargo build --release
+
+# With neural embeddings
+cargo build --release --features neural-embeddings
+
+# macOS: faster embedding inference via Apple's BLAS
+cargo build --release --features neural-embeddings,accelerate
+```
+
+On first run with `neural-embeddings`, the daemon downloads the model weights (~91MB) from Hugging Face Hub. They are cached in `~/.cache/huggingface/hub/` for subsequent runs.
+
+**2. Install the binary**
+
+```bash
+# Symlink from build output (recommended for development — cargo build updates it automatically)
+sudo ln -sf "$(pwd)/target/release/command-rec" /usr/local/bin/command-rec
+
+# Static copy (for one-off installs)
+sudo cp target/release/command-rec /usr/local/bin/command-rec
+
+# Or via cargo (places binary in ~/.cargo/bin/, usually already in $PATH)
+cargo install --path crates/daemon
+```
+
+**3. Install the shell plugin**
+
+The plugin needs a stable path — either keep it at the repo location or copy it to `~/.config/command-rec/`:
+
+```bash
+# Copy to stable path (recommended — survives moving the repo)
+mkdir -p ~/.config/command-rec
+cp plugins/command-rec.zsh ~/.config/command-rec/plugin.zsh   # or .bash / .fish
+```
+
+Then source from your shell rc file:
+
+```bash
+# ~/.zshrc
+source ~/.config/command-rec/plugin.zsh
+
+# ~/.bashrc (or ~/.bash_profile on macOS)
+source ~/.config/command-rec/plugin.bash
+
+# ~/.config/fish/config.fish
+source ~/.config/command-rec/plugin.fish
+```
+
+The plugin requires one of these for UNIX socket communication: `socat` (recommended), `zsh/net/socket` (zsh only), or `perl` (universal fallback).
+
+```bash
+brew install socat        # macOS
+sudo apt install socat    # Debian/Ubuntu
+```
+
+**4. Start the daemon**
+
+```bash
+command-rec start
+```
+
 ## Running Tests
 
 ```bash

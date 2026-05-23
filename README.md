@@ -24,7 +24,47 @@ Every command you run is captured with metadata (cwd, git repo, exit code, sessi
 
 ## Quick Start
 
-### 1. Build
+### 1. Clone and run the installer
+
+```bash
+git clone https://github.com/your-org/command-recommendation
+cd command-recommendation
+./install.sh
+```
+
+The installer will:
+- Ask whether to include neural embeddings (semantic search)
+- Build the binary with `cargo`
+- Install it to `/usr/local/bin/command-rec` (requires sudo)
+- Copy the shell plugin to `~/.config/command-rec/`
+- Add a `source` line to your shell's rc file (`~/.zshrc`, `~/.bashrc`, or `config.fish`)
+- Start the daemon
+
+Open a new shell session and run `command-rec status` to confirm everything is working.
+
+**Shell override** — if auto-detection picks the wrong shell:
+```bash
+./install.sh --shell zsh    # or bash, fish
+```
+
+### 2. Start the daemon
+
+The daemon is started automatically by the installer and by the shell plugin when your shell session begins.
+
+```bash
+command-rec start     # start manually
+command-rec stop      # stop — stays stopped until you restart or open a new shell
+command-rec status    # check if running
+```
+
+Once you explicitly run `command-rec stop`, the daemon stays stopped. It will not auto-restart until you run `command-rec start` or open a new shell session.
+
+**Restart:**
+```bash
+command-rec stop && command-rec start
+```
+
+### Manual build (alternative to the installer)
 
 ```bash
 # Standard build (text search + heuristics, no embeddings)
@@ -37,52 +77,14 @@ cargo build --release --features neural-embeddings
 cargo build --release --features neural-embeddings,accelerate
 ```
 
-Install to make `command-rec` available globally:
-
-```bash
-# Option A: cargo install (puts binary in ~/.cargo/bin/, usually already in $PATH)
-cargo install --path crates/daemon --features neural-embeddings,accelerate
-
-# Option B: symlink from the build output
-ln -s $(pwd)/target/release/command-rec /usr/local/bin/command-rec
-```
-
-On first run with `neural-embeddings`, the daemon downloads the model weights (~91MB) from Hugging Face Hub. They are cached in `~/.cache/huggingface/hub/` for subsequent runs.
-
-### 2. Install the shell plugin
-
-**zsh** — add to `~/.zshrc`:
-
-```bash
-source /path/to/command-recommendation/plugins/command-rec.zsh
-```
-
-**bash** — add to `~/.bashrc`:
-
-```bash
-source /path/to/command-recommendation/plugins/command-rec.bash
-```
-
-**fish** — copy to conf.d or add to `config.fish`:
-
-```fish
-source /path/to/command-recommendation/plugins/command-rec.fish
-```
+On first run with `neural-embeddings`, the daemon downloads the model weights (~91MB) from Hugging Face Hub, cached in `~/.cache/huggingface/hub/` for subsequent runs.
 
 The plugins need one of these for UNIX socket communication: `socat` (recommended), `zsh/net/socket` (zsh only), or `perl` (universal fallback). Install socat for best performance:
 
     brew install socat        # macOS
     sudo apt install socat    # Debian/Ubuntu
 
-### 3. Start the daemon
-
-```bash
-command-rec start
-```
-
-The daemon starts in the background. The shell plugin will also auto-start it if needed.
-
-### 4. Use it
+### 3. Use it
 
 - **Ctrl-G** — opens the search overlay with your most recent commands, ranked by context. Type to filter, arrow keys to navigate, Enter to select, Escape to cancel.
 - **Tab** — accepts a post-command prediction (shown after each command you run) or a prefix suggestion.
@@ -96,6 +98,25 @@ command-rec start       # Start the daemon in background
 command-rec stop        # Stop the daemon
 command-rec status      # Show daemon status, backend, command count
 command-rec import      # Import existing shell history
+```
+
+### Daemon lifecycle
+
+| Item | Detail |
+|------|--------|
+| Socket | `~/.config/command-rec/daemon.sock` (or `$XDG_CONFIG_HOME/command-rec/daemon.sock`) |
+| PID file | `~/.config/command-rec/daemon.pid` — same directory as the socket |
+| Config | `~/.config/command-rec/config.toml` — created with defaults on first run |
+| History DB | `~/.config/command-rec/history.db` |
+| Logs | No log file by default. For debug output: `RUST_LOG=debug command-rec start` (logs to stderr before the process daemonizes) |
+| Restart | `command-rec stop && command-rec start` |
+| Auto-start | The shell plugin starts the daemon once when your shell session loads, if it isn't already running. `command-rec stop` keeps it stopped for that session. |
+
+### Uninstall
+
+```bash
+./install.sh --uninstall   # remove binary, plugin copy, and rc line (keeps history/config)
+./install.sh --purge       # everything above + delete ~/.config/command-rec/ (asks to confirm)
 ```
 
 ### Import existing history

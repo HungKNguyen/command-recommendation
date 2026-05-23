@@ -407,3 +407,28 @@ All weights are in `config.toml` under `[scoring]`. Some guidelines:
 - **Increase `frequency_weight`** if you want the system to strongly favor your most-used commands.
 
 The defaults are designed for a general developer workflow. Most people won't need to change them.
+
+## Signal use by user interaction
+
+| Signal                   | Ghost text | Predict next    | Ctrl-G overlay   |
+| ------------------------ | ---------- | --------------- | ---------------- |
+| **Retrieval**            |            |                 |                  |
+| Prefix LIKE scan         | ✓          | ✗               | ✗                |
+| FTS5 full-text           | ✗          | ✗               | ✓                |
+| Embeddings (semantic)    | ✗          | ✗               | ✓ (feature flag) |
+| Markov transition table  | ✗          | ✓ (sole source) | ✗                |
+| Recent commands fallback | ✗          | ✗               | ✓ (empty query)  |
+| **Scoring**              |            |                 |                  |
+| Recency                  | ✓          | ✗               | ✓                |
+| Frequency                | ✓          | ✗               | ✓                |
+| Repo match               | ✓          | scoped¹         | ✓                |
+| CWD match                | ✓          | ✗               | ✓                |
+| Fuzzy match              | ✓          | ✗               | ✓                |
+| FTS5 rank                | ✗          | ✗               | ✓                |
+| Markov weight            | ✗          | raw ratio²      | ✗                |
+
+¹ Repo is used as a lookup key for `get_transitions(repo, prev_cmd)`, not a scoring weight — different repos have separate Markov tables.
+
+² Predict next bypasses `score_candidates` entirely, scoring is purely `count / total_transitions`.
+
+The key gap you noticed falls out directly from the table: ghost text and predict next share zero signals. Ghost text is recency/frequency over prefix-matched history; predict next is sequence probability from the Markov table. They're independent by design, which is why they can disagree even on the same prefix.

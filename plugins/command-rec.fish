@@ -132,7 +132,7 @@ function _command_rec_capture
     set -l cmd "$argv[1]"
     set -l exit_code "$argv[2]"
 
-    _command_rec_ensure_daemon; or return
+    test -S "$COMMAND_REC_SOCKET"; or return
 
     set -l cwd (pwd)
     set -l repo (_command_rec_git_repo)
@@ -378,7 +378,7 @@ end
 
 # The function that opens the Ctrl-G overlay.
 function _command_rec_overlay
-    _command_rec_ensure_daemon; or return
+    test -S "$COMMAND_REC_SOCKET"; or return
 
     set -l query ""
     set -l selected 0
@@ -495,6 +495,7 @@ end
 if test "$COMMAND_REC_ENABLE_OVERLAY" = "true"
     _command_rec_bind_overlay
 end
+_command_rec_ensure_daemon
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution

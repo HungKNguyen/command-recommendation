@@ -148,7 +148,7 @@ _command_rec_precmd() {
     # Skip empty commands and common navigation
     [[ -z "${cmd// /}" ]] && return
 
-    _command_rec_ensure_daemon || return
+    [[ -S "$COMMAND_REC_SOCKET" ]] || return
 
     local cwd="$PWD"
     local repo
@@ -393,7 +393,7 @@ _command_rec_overlay_render() {
 
 # The ZLE widget that opens the Ctrl-G overlay.
 _command_rec_overlay_widget() {
-    _command_rec_ensure_daemon || { zle reset-prompt; return; }
+    [[ -S "$COMMAND_REC_SOCKET" ]] || { zle reset-prompt; return; }
 
     local query=""
     local selected=0
@@ -516,6 +516,7 @@ _command_rec_bind_overlay() {
     bindkey "$_crec_zsh_key" _command_rec_overlay_widget
 }
 [[ "$COMMAND_REC_ENABLE_OVERLAY" == "true" ]] && _command_rec_bind_overlay
+_command_rec_ensure_daemon
 
 # ---------------------------------------------------------------------------
 # Post-command predictions: suggest likely next commands after execution
