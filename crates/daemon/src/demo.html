@@ -19,6 +19,10 @@
   label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 4px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; }
   input[type="text"] { width: 100%; padding: 8px 10px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; font-size: 14px; margin-bottom: 12px; }
   input[type="text"]:focus { outline: none; border-color: #3b82f6; }
+  input[type="text"]:disabled { opacity: 0.5; cursor: not-allowed; }
+  .mode-row { display: flex; gap: 4px; margin-bottom: 12px; }
+  .mode-row button { flex: 1; padding: 6px 4px; font-size: 12px; }
+  .mode-row button.active { background: #3b82f6; color: #fff; border-color: #3b82f6; }
   .section-title { font-size: 13px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid #334155; }
   .weight-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .weight-row label { margin: 0; min-width: 70px; font-size: 11px; }
@@ -57,6 +61,13 @@
 
 <div class="main">
   <div class="sidebar panel">
+    <label>Mode</label>
+    <div class="mode-row" id="mode-row">
+      <button data-mode="search_overlay" class="active">Search</button>
+      <button data-mode="ghost_text">Ghost text</button>
+      <button data-mode="predict_next">Predict next</button>
+    </div>
+
     <label for="q">Search Query</label>
     <input type="text" id="q" placeholder="cargo build, git commit, ..." autofocus>
 
@@ -79,7 +90,7 @@
 
     <div class="section-title">Scoring Weights</div>
     <div id="sliders"></div>
-    <button id="reset-btn" style="margin-top:8px;">Reset to Defaults</button>
+    <button id="reset-btn" style="margin-top:8px;">Reset to <span id="reset-mode-label">search</span> defaults</button>
   </div>
 
   <div class="content">
@@ -130,6 +141,8 @@ let debounceTimer = null;
 let rescoreTimer = null;
 let pipelineAvailable = false;
 let pipelineMode = false;
+let currentMode = 'search_overlay';
+const MODE_LABELS = { search_overlay: 'search', ghost_text: 'ghost text', predict_next: 'predict next' };
 
 // Build sliders
 const slidersDiv = document.getElementById('sliders');
@@ -148,10 +161,29 @@ WEIGHT_DEFS.forEach(w => {
 document.getElementById('reset-btn').addEventListener('click', () => {
   WEIGHT_DEFS.forEach(w => {
     const v = defaultWeights[w.key] || 0;
-    document.getElementById(`w-${w.key}`).value = v;
+    const slider = document.getElementById(`w-${w.key}`);
+    slider.value = v;
+    delete slider.dataset.touched;
     document.getElementById(`v-${w.key}`).textContent = parseFloat(v).toFixed(w.step < 1 ? 1 : 0);
   });
   doRescore();
+});
+
+// Mode buttons
+document.querySelectorAll('#mode-row button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.mode;
+    if (mode === currentMode) return;
+    currentMode = mode;
+    document.querySelectorAll('#mode-row button').forEach(b => b.classList.toggle('active', b === btn));
+    document.getElementById('reset-mode-label').textContent = MODE_LABELS[mode];
+    // Predict-next ignores the typed query.
+    const qEl = document.getElementById('q');
+    qEl.disabled = (mode === 'predict_next');
+    // Clear touched flag so sliders pick up the new profile's defaults.
+    document.querySelectorAll('#sliders input[type="range"]').forEach(el => delete el.dataset.touched);
+    doSearch();
+  });
 });
 
 // Pipeline toggle
@@ -238,6 +270,7 @@ async function doSearch() {
   if (cwd) params.set('cwd', cwd);
   if (prev) params.set('previous_command', prev);
   params.set('limit', '20');
+  params.set('mode', currentMode);
 
   try {
     if (pipelineMode) {
@@ -288,6 +321,7 @@ async function doSearch() {
 async function doRescore() {
   const params = new URLSearchParams();
   params.set('limit', '20');
+  params.set('mode', currentMode);
   WEIGHT_DEFS.forEach(w => {
     params.set(w.key, document.getElementById(`w-${w.key}`).value);
   });
@@ -318,6 +352,10 @@ document.querySelectorAll('#sliders input[type="range"]').forEach(el => {
     document.getElementById('backend-label').textContent = data.backend;
     document.getElementById('cmd-count').textContent = data.command_count.toLocaleString();
     document.getElementById('status-dot').classList.add('ok');
+    const cwdEl = document.getElementById('cwd');
+    const repoEl = document.getElementById('repo');
+    if (!cwdEl.value && data.cwd) cwdEl.value = data.cwd;
+    if (!repoEl.value && data.repo) repoEl.value = data.repo;
     if (data.pipeline_available) {
       pipelineAvailable = true;
       document.getElementById('pipeline-toggle-section').style.display = '';

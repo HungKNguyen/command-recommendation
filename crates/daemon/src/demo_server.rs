@@ -44,10 +44,29 @@ struct SearchParams {
     previous_command: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    mode: Mode,
 }
 
 fn default_limit() -> usize {
     10
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    SearchOverlay,
+    GhostText,
+    PredictNext,
+}
+
+fn weights_for(config: &Config, mode: Mode) -> ScoringWeights {
+    match mode {
+        Mode::SearchOverlay => config.scoring.search_overlay.clone(),
+        Mode::GhostText => config.scoring.ghost_text.clone(),
+        Mode::PredictNext => config.scoring.predict_next.clone(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +81,8 @@ struct RescoreParams {
     embedding_weight: Option<f64>,
     recency_half_life_hours: Option<f64>,
     recency_floor: Option<f64>,
+    #[serde(default)]
+    mode: Mode,
 }
 
 #[derive(Serialize)]
@@ -135,6 +156,33 @@ struct StatusResponse {
     backend: String,
     command_count: u64,
     pipeline_available: bool,
+    cwd: String,
+    repo: Option<String>,
+}
+
+fn detect_current_cwd() -> String {
+    std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn detect_current_repo(cwd: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 #[derive(Serialize)]
@@ -173,14 +221,23 @@ async fn handle_search(
     let cwd = params.cwd.clone().unwrap_or_default();
     let repo = params.repo.clone();
 
+    // Mode shapes the request:
+    //  - predict_next forces empty query (recent + Markov-seeded pool).
+    //  - ghost_text restricts FTS to prefix-only matches.
+    let effective_query = if params.mode == Mode::PredictNext {
+        String::new()
+    } else {
+        params.q.clone()
+    };
+    let mode_weights = weights_for(&state.config, params.mode);
     let query = SearchQuery {
-        query: params.q.clone(),
+        query: effective_query.clone(),
         repo: repo.clone(),
         cwd: params.cwd.clone(),
         previous_command: params.previous_command.clone(),
         limit: params.limit,
-        candidate_pool_size: Some(state.config.scoring.search_overlay.candidate_pool_size),
-        prefix_only: false,
+        candidate_pool_size: Some(mode_weights.candidate_pool_size),
+        prefix_only: params.mode == Mode::GhostText,
         markov_candidates: Vec::new(),
     };
 
@@ -202,11 +259,11 @@ async fn handle_search(
             (Vec::new(), Vec::new())
         };
 
-    let weights = state.config.scoring.search_overlay.clone();
+    let weights = mode_weights.clone();
     let context = ScoringContext {
         current_repo: repo.clone(),
         current_cwd: cwd.clone(),
-        query: params.q.clone(),
+        query: effective_query.clone(),
         now: chrono::Utc::now(),
         markov_transitions: markov_transitions.clone(),
         global_markov_transitions: global_markov_transitions.clone(),
@@ -231,7 +288,7 @@ async fn handle_search(
         candidates,
         markov_transitions,
         global_markov_transitions,
-        query_text: params.q.clone(),
+        query_text: effective_query.clone(),
         current_repo: repo.clone(),
         current_cwd: cwd.clone(),
     });
@@ -240,12 +297,12 @@ async fn handle_search(
 
     Ok(Json(SearchResponse {
         query: QueryInfo {
-            text: params.q,
+            text: effective_query,
             repo,
             cwd: params.cwd,
             previous_command: params.previous_command,
             limit: params.limit,
-            candidate_pool_size: state.config.scoring.search_overlay.candidate_pool_size,
+            candidate_pool_size: mode_weights.candidate_pool_size,
         },
         db_query: debug_info,
         raw_candidates,
@@ -264,7 +321,7 @@ async fn handle_rescore(
     let cached = state.last_candidates.lock().await;
     let cached = cached.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
 
-    let mut weights = state.config.scoring.search_overlay.clone();
+    let mut weights = weights_for(&state.config, params.mode);
     if let Some(v) = params.repo_weight {
         weights.repo_weight = v;
     }
@@ -331,10 +388,15 @@ async fn handle_status(
         { false }
     };
 
+    let cwd = detect_current_cwd();
+    let repo = if cwd.is_empty() { None } else { detect_current_repo(&cwd) };
+
     Ok(Json(StatusResponse {
         backend: backend.to_string(),
         command_count: count,
         pipeline_available,
+        cwd,
+        repo,
     }))
 }
 
@@ -357,16 +419,21 @@ async fn handle_pipeline_search(
     let mongo = state.mongo_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let start = Instant::now();
 
-    let weights = state.config.scoring.search_overlay.clone();
+    let weights = weights_for(&state.config, params.mode);
+    let effective_query = if params.mode == Mode::PredictNext {
+        String::new()
+    } else {
+        params.q.clone()
+    };
     let ctx = PipelineContext {
-        query: params.q.clone(),
+        query: effective_query,
         current_repo: params.repo.clone(),
         current_cwd: params.cwd.clone().unwrap_or_default(),
         previous_command: params.previous_command.clone(),
         now: chrono::Utc::now(),
         weights: weights.clone(),
         limit: params.limit,
-        candidate_pool_size: state.config.scoring.search_overlay.candidate_pool_size,
+        candidate_pool_size: weights.candidate_pool_size,
     };
 
     let (results, pipeline_docs) = mongo

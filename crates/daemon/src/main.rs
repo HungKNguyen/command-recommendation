@@ -181,9 +181,44 @@ fn handle_stop(config: &Config) {
     process::exit(1);
 }
 
+fn cli_enabled_features() -> Vec<&'static str> {
+    let mut f = Vec::new();
+    if cfg!(feature = "neural-embeddings") {
+        f.push("neural-embeddings");
+    }
+    if cfg!(feature = "accelerate") {
+        f.push("accelerate");
+    }
+    if cfg!(feature = "mongo-pipeline") {
+        f.push("mongo-pipeline");
+    }
+    f
+}
+
+fn fmt_features(features: &[impl AsRef<str>]) -> String {
+    if features.is_empty() {
+        "(none)".to_string()
+    } else {
+        features.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+fn print_cli_build() {
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let features = cli_enabled_features();
+    println!(
+        "CLI: command-rec {} ({}; features: {})",
+        env!("CARGO_PKG_VERSION"),
+        profile,
+        fmt_features(&features),
+    );
+}
+
 fn handle_status(config: &Config) {
     let pid_path = pid_file_path(config);
     let socket_path = &config.socket_path;
+
+    print_cli_build();
 
     match read_pid(&pid_path) {
         Some(pid) if is_process_running(pid) => {
@@ -196,12 +231,20 @@ fn handle_status(config: &Config) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             match rt.block_on(query_daemon_status(socket_path)) {
                 Ok(status) => {
+                    let daemon_profile = if status.debug_build { "debug" } else { "release" };
                     println!("Status: running (PID {})", pid);
+                    println!(
+                        "Daemon: command-rec {} ({}; features: {})",
+                        if status.version.is_empty() { "?" } else { &status.version },
+                        daemon_profile,
+                        fmt_features(&status.features),
+                    );
                     println!("Backend: {}", status.backend);
                     println!("Commands: {}", status.command_count);
                 }
                 Err(_) => {
                     println!("Status: running (PID {})", pid);
+                    println!("Daemon: (unable to query — build info unavailable)");
                     println!("Backend: {}", backend);
                     println!("Commands: (unable to query)");
                 }

@@ -46,6 +46,15 @@ pub struct StatusResponse {
     pub running: bool,
     pub backend: String,
     pub command_count: u64,
+    /// `CARGO_PKG_VERSION` of the running daemon.
+    #[serde(default)]
+    pub version: String,
+    /// Compile-time feature flags that were enabled in the running binary.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// `true` if the daemon was built with debug_assertions (i.e. not `--release`).
+    #[serde(default)]
+    pub debug_build: bool,
 }
 
 /// All possible messages that can be sent to the daemon.
@@ -211,6 +220,9 @@ mod tests {
             running: true,
             backend: "sqlite".to_string(),
             command_count: 1234,
+            version: "0.1.0".to_string(),
+            features: vec!["neural-embeddings".to_string()],
+            debug_build: false,
         });
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: IpcResponse = serde_json::from_str(&json).unwrap();

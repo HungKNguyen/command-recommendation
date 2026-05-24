@@ -132,7 +132,6 @@ impl SqliteStore {
                 last_seen TEXT NOT NULL DEFAULT '',
                 UNIQUE(repo, cwd, from_command, to_command)
             );
-            CREATE INDEX IF NOT EXISTS idx_transitions_last_seen ON transitions(last_seen);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS commands_fts USING fts5(
                 command,
@@ -171,11 +170,14 @@ impl SqliteStore {
         };
         if !has_last_seen {
             conn.execute_batch(
-                "ALTER TABLE transitions ADD COLUMN last_seen TEXT NOT NULL DEFAULT '';
-                 CREATE INDEX IF NOT EXISTS idx_transitions_last_seen ON transitions(last_seen);",
+                "ALTER TABLE transitions ADD COLUMN last_seen TEXT NOT NULL DEFAULT '';",
             )
             .map_err(|e| StorageError::Database(format!("transitions ALTER: {e}")))?;
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_transitions_last_seen ON transitions(last_seen);",
+        )
+        .map_err(|e| StorageError::Database(format!("transitions index: {e}")))?;
         // Backfill empty `last_seen` values with NOW. Idempotent: subsequent
         // runs match nothing because rows fill in on first upsert too.
         let now = chrono::Utc::now().to_rfc3339();

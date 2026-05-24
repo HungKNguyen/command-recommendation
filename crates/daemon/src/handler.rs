@@ -21,6 +21,22 @@ const MAX_SESSION_TRACKER_ENTRIES: usize = 10_000;
 /// Tracks the previous command per session for Markov transition recording.
 pub type SessionTracker = Arc<Mutex<HashMap<String, String>>>;
 
+/// Compile-time feature flags enabled in this daemon binary. Kept in sync by
+/// hand with `crates/daemon/Cargo.toml [features]`.
+fn enabled_features() -> Vec<String> {
+    let mut f = Vec::new();
+    if cfg!(feature = "neural-embeddings") {
+        f.push("neural-embeddings".to_string());
+    }
+    if cfg!(feature = "accelerate") {
+        f.push("accelerate".to_string());
+    }
+    if cfg!(feature = "mongo-pipeline") {
+        f.push("mongo-pipeline".to_string());
+    }
+    f
+}
+
 pub async fn process_request(
     request: IpcRequest,
     store: &Arc<dyn command_rec_shared::HistoryStore>,
@@ -41,6 +57,9 @@ pub async fn process_request(
                 running: true,
                 backend: backend_name.to_string(),
                 command_count,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                features: enabled_features(),
+                debug_build: cfg!(debug_assertions),
             })
         }
         IpcRequest::CaptureCommand(capture) => {
