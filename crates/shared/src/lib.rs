@@ -9,7 +9,10 @@ pub mod session;
 pub mod storage;
 pub mod types;
 
-pub use config::{BackendChoice, Config, ConfigError, FeatureToggles, RetentionConfig, ScoringWeights};
+pub use config::{
+    BackendChoice, Config, ConfigError, FeatureToggles, RetentionConfig, ScoringConfig,
+    ScoringWeights,
+};
 pub use embedder::{Embedder, EmbedderError};
 #[cfg(feature = "neural-embeddings")]
 pub use embedder::{SentenceEmbedder, EMBEDDING_DIM};
@@ -20,7 +23,7 @@ pub use ipc::{
 pub use storage::mongodb::MongoDbStore;
 #[cfg(feature = "mongo-pipeline")]
 pub use scoring::pipeline::{PipelineContext, PipelineScoredResult};
-pub use scoring::{score_candidates, ScoringContext};
+pub use scoring::{markov_blend_score, score_candidates, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};
 pub use storage::sqlite::SqliteStore;
 pub use storage::{HistoryStore, StorageError, Transition};

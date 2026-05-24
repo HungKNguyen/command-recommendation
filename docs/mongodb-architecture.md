@@ -23,7 +23,7 @@ MongoDB (commands + transitions collections)
 1. **Capture**: Shell plugin sends each executed command to the daemon via UNIX socket with metadata (command text, cwd, repo, timestamp, exit code, session ID).
 2. **Storage**: Daemon inserts into `commands` collection. If `neural-embeddings` feature is enabled, a 384-dimensional sentence embedding is computed and stored alongside the command.
 3. **Transition Recording**: Daemon tracks command sequences per session. When command B follows command A in the same session, it upserts `{from: A, to: B, count++}` in the `transitions` collection.
-4. **Search**: When the user opens the search overlay (Ctrl-G) or types a prefix (ghost text), the daemon builds a MongoDB aggregation pipeline that retrieves and scores candidates in a single round-trip.
+4. **Search**: When the user opens the search overlay or types a prefix (ghost text), the daemon builds a MongoDB aggregation pipeline that retrieves and scores candidates in a single round-trip.
 5. **Response**: Scored results are returned to the shell plugin for display.
 
 ### Architecture Diagram

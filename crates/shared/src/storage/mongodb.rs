@@ -311,6 +311,44 @@ impl MongoDbStore {
         Ok(results)
     }
 
+    /// Hydrate `CommandCandidate`s for a given list of command texts.
+    /// Used to merge Markov transition targets into the candidate pool.
+    async fn hydrate_commands_by_text(
+        &self,
+        commands: &[String],
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        use futures_util::StreamExt;
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pipeline = vec![
+            doc! { "$match": { "command": { "$in": commands } } },
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$sum": 1_i64 },
+            }},
+        ];
+        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
+        let mut results = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc_to_command(&doc)?;
+            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
+            let mut raw_scores = std::collections::HashMap::new();
+            raw_scores.insert("frequency".to_string(), frequency);
+            raw_scores.insert("markov_candidate".to_string(), 1.0);
+            results.push(CommandCandidate { command, raw_scores });
+        }
+        Ok(results)
+    }
+
     /// Fallback text search using MongoDB $text index.
     async fn text_search(
         &self,
@@ -383,14 +421,50 @@ impl HistoryStore for MongoDbStore {
     ) -> Result<Vec<CommandCandidate>, StorageError> {
         let search_limit = query.candidate_pool_size.unwrap_or(200);
 
+        // Filter Markov candidates: in prefix mode, only those that start with the typed query.
+        let markov_filtered: Vec<String> = if query.markov_candidates.is_empty() {
+            Vec::new()
+        } else if query.prefix_only {
+            let q = query.query.as_str();
+            query.markov_candidates.iter().filter(|c| c.starts_with(q)).cloned().collect()
+        } else {
+            query.markov_candidates.clone()
+        };
+        let markov_hydrated = if markov_filtered.is_empty() {
+            Vec::new()
+        } else {
+            self.hydrate_commands_by_text(&markov_filtered).await.unwrap_or_default()
+        };
+
+        let merge =
+            |sources: Vec<Vec<CommandCandidate>>| -> Vec<CommandCandidate> {
+                let mut merged: std::collections::HashMap<String, CommandCandidate> =
+                    std::collections::HashMap::new();
+                for source in sources {
+                    for c in source {
+                        merged
+                            .entry(c.command.command.clone())
+                            .and_modify(|existing| {
+                                for (k, v) in &c.raw_scores {
+                                    existing.raw_scores.entry(k.clone()).or_insert(*v);
+                                }
+                            })
+                            .or_insert(c);
+                    }
+                }
+                merged.into_values().collect()
+            };
+
         // Prefix-only: fast regex prefix scan, skip text index and embeddings
         if query.prefix_only {
-            return self.prefix_search(query, search_limit).await;
+            let prefix = self.prefix_search(query, search_limit).await?;
+            return Ok(merge(vec![prefix, markov_hydrated]));
         }
 
         // Empty query: return recent commands (no text search needed)
         if query.query.trim().is_empty() {
-            return self.recent_commands(search_limit).await;
+            let recent = self.recent_commands(search_limit).await?;
+            return Ok(merge(vec![recent, markov_hydrated]));
         }
 
         let text_results = match self.text_search(query, search_limit).await {
@@ -401,37 +475,19 @@ impl HistoryStore for MongoDbStore {
             }
         };
 
-        if self.embedder.is_none() {
-            return Ok(text_results);
-        }
-
-        let vec_results = match self.vector_search(query, search_limit).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Vector search unavailable: {e}");
-                return Ok(text_results);
+        let vec_results: Vec<CommandCandidate> = if self.embedder.is_some() {
+            match self.vector_search(query, search_limit).await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("Vector search unavailable: {e}");
+                    Vec::new()
+                }
             }
+        } else {
+            Vec::new()
         };
 
-        // Merge: union by command text, combine raw_scores from both sources
-        let mut merged: std::collections::HashMap<String, CommandCandidate> =
-            std::collections::HashMap::new();
-
-        for c in text_results {
-            merged.entry(c.command.command.clone()).or_insert(c);
-        }
-        for c in vec_results {
-            merged
-                .entry(c.command.command.clone())
-                .and_modify(|existing| {
-                    for (k, v) in &c.raw_scores {
-                        existing.raw_scores.insert(k.clone(), *v);
-                    }
-                })
-                .or_insert(c);
-        }
-
-        Ok(merged.into_values().collect())
+        Ok(merge(vec![text_results, vec_results, markov_hydrated]))
     }
 
     async fn search_commands_debug(
@@ -539,6 +595,34 @@ impl HistoryStore for MongoDbStore {
             "repo": repo,
             "from_command": from_command,
         };
+        let options = FindOptions::builder()
+            .sort(doc! { "count": -1 })
+            .build();
+
+        let mut cursor = self.transitions.find(filter).with_options(options).await.map_err(map_db_err)?;
+
+        let mut transitions = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            transitions.push(Transition {
+                from_command: doc.get_str("from_command").map_err(map_db_err)?.to_string(),
+                to_command: doc.get_str("to_command").map_err(map_db_err)?.to_string(),
+                cwd: doc.get_str("cwd").unwrap_or("").to_string(),
+                count: doc.get_i64("count").map_err(map_db_err)? as u64,
+            });
+        }
+
+        Ok(transitions)
+    }
+
+    async fn get_global_transitions(
+        &self,
+        from_command: &str,
+    ) -> Result<Vec<Transition>, StorageError> {
+        use futures_util::StreamExt;
+        use mongodb::options::FindOptions;
+
+        let filter = doc! { "from_command": from_command };
         let options = FindOptions::builder()
             .sort(doc! { "count": -1 })
             .build();

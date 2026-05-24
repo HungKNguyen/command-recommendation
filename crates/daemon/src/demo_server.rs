@@ -29,6 +29,7 @@ struct AppState {
 struct CachedSearch {
     candidates: Vec<CommandCandidate>,
     markov_transitions: Vec<Transition>,
+    global_markov_transitions: Vec<Transition>,
     query_text: String,
     current_repo: Option<String>,
     current_cwd: String,
@@ -178,8 +179,9 @@ async fn handle_search(
         cwd: params.cwd.clone(),
         previous_command: params.previous_command.clone(),
         limit: params.limit,
-        candidate_pool_size: Some(state.config.scoring.candidate_pool_size),
+        candidate_pool_size: Some(state.config.scoring.search_overlay.candidate_pool_size),
         prefix_only: false,
+        markov_candidates: Vec::new(),
     };
 
     let (candidates, debug_info) = state
@@ -189,24 +191,25 @@ async fn handle_search(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Fetch Markov transitions (all cwds — scorer handles blending)
-    let markov_transitions: Vec<Transition> = if let Some(ref prev_cmd) = params.previous_command {
-        let r = repo.as_deref().unwrap_or("");
-        state
-            .store
-            .get_transitions(r, prev_cmd)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let (markov_transitions, global_markov_transitions): (Vec<Transition>, Vec<Transition>) =
+        if let Some(ref prev_cmd) = params.previous_command {
+            let r = repo.as_deref().unwrap_or("");
+            let repo_fut = state.store.get_transitions(r, prev_cmd);
+            let global_fut = state.store.get_global_transitions(prev_cmd);
+            let (repo_res, global_res) = tokio::join!(repo_fut, global_fut);
+            (repo_res.unwrap_or_default(), global_res.unwrap_or_default())
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
-    let weights = state.config.scoring.clone();
+    let weights = state.config.scoring.search_overlay.clone();
     let context = ScoringContext {
         current_repo: repo.clone(),
         current_cwd: cwd.clone(),
         query: params.q.clone(),
         now: chrono::Utc::now(),
         markov_transitions: markov_transitions.clone(),
+        global_markov_transitions: global_markov_transitions.clone(),
         weights: weights.clone(),
     };
 
@@ -227,6 +230,7 @@ async fn handle_search(
     *state.last_candidates.lock().await = Some(CachedSearch {
         candidates,
         markov_transitions,
+        global_markov_transitions,
         query_text: params.q.clone(),
         current_repo: repo.clone(),
         current_cwd: cwd.clone(),
@@ -241,7 +245,7 @@ async fn handle_search(
             cwd: params.cwd,
             previous_command: params.previous_command,
             limit: params.limit,
-            candidate_pool_size: state.config.scoring.candidate_pool_size,
+            candidate_pool_size: state.config.scoring.search_overlay.candidate_pool_size,
         },
         db_query: debug_info,
         raw_candidates,
@@ -260,7 +264,7 @@ async fn handle_rescore(
     let cached = state.last_candidates.lock().await;
     let cached = cached.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
 
-    let mut weights = state.config.scoring.clone();
+    let mut weights = state.config.scoring.search_overlay.clone();
     if let Some(v) = params.repo_weight {
         weights.repo_weight = v;
     }
@@ -292,6 +296,7 @@ async fn handle_rescore(
         query: cached.query_text.clone(),
         now: chrono::Utc::now(),
         markov_transitions: cached.markov_transitions.clone(),
+        global_markov_transitions: cached.global_markov_transitions.clone(),
         weights: weights.clone(),
     };
 
@@ -352,7 +357,7 @@ async fn handle_pipeline_search(
     let mongo = state.mongo_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let start = Instant::now();
 
-    let weights = state.config.scoring.clone();
+    let weights = state.config.scoring.search_overlay.clone();
     let ctx = PipelineContext {
         query: params.q.clone(),
         current_repo: params.repo.clone(),
@@ -361,7 +366,7 @@ async fn handle_pipeline_search(
         now: chrono::Utc::now(),
         weights: weights.clone(),
         limit: params.limit,
-        candidate_pool_size: Some(state.config.scoring.candidate_pool_size),
+        candidate_pool_size: Some(state.config.scoring.search_overlay.candidate_pool_size),
     };
 
     let (results, pipeline_docs) = mongo

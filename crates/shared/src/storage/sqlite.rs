@@ -20,6 +20,25 @@ pub struct SqliteStore {
     embedder: Option<Arc<dyn Embedder>>,
 }
 
+/// Merge multiple candidate lists by command text. Later sources' `raw_scores`
+/// are merged onto earlier ones; the first occurrence's metadata is preserved.
+fn merge_candidates(sources: Vec<Vec<CommandCandidate>>) -> Vec<CommandCandidate> {
+    let mut merged: HashMap<String, CommandCandidate> = HashMap::new();
+    for source in sources {
+        for c in source {
+            merged
+                .entry(c.command.command.clone())
+                .and_modify(|existing| {
+                    for (k, v) in &c.raw_scores {
+                        existing.raw_scores.entry(k.clone()).or_insert(*v);
+                    }
+                })
+                .or_insert(c);
+        }
+    }
+    merged.into_values().collect()
+}
+
 impl SqliteStore {
     /// Open (or create) a SQLite database at the given path and run migrations.
     pub fn open(path: &Path, embedder: Option<Arc<dyn Embedder>>) -> Result<Self, StorageError> {
@@ -224,6 +243,63 @@ impl SqliteStore {
             });
         }
 
+        Ok(results)
+    }
+
+    /// Hydrate `CommandCandidate`s for a list of command texts by looking up the most
+    /// recent matching row for each. Used to merge Markov transition targets into the
+    /// candidate pool so they can compete for the top spots even when text search
+    /// wouldn't surface them.
+    fn hydrate_commands_by_text(
+        conn: &Connection,
+        commands: &[String],
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Build a parameterized IN (...) clause.
+        let placeholders = (1..=commands.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp,
+                    latest.exit_code, latest.session_id, sub.freq
+             FROM (
+                 SELECT command, COUNT(*) as freq, MAX(id) as latest_id
+                 FROM commands
+                 WHERE command IN ({placeholders})
+                 GROUP BY command
+             ) sub
+             JOIN commands latest ON latest.id = sub.latest_id"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+        let params_vec: Vec<&dyn rusqlite::ToSql> =
+            commands.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(params_vec.as_slice(), |row| {
+                let cmd: String = row.get(0)?;
+                let cwd: String = row.get(1)?;
+                let repo: Option<String> = row.get(2)?;
+                let ts_str: String = row.get(3)?;
+                let exit_code: i32 = row.get(4)?;
+                let session_id: String = row.get(5)?;
+                let freq: i64 = row.get(6)?;
+                Ok((cmd, cwd, repo, ts_str, exit_code, session_id, freq))
+            })
+            .map_err(map_db_err)?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let (cmd, cwd, repo, ts_str, exit_code, session_id, freq) = row.map_err(map_db_err)?;
+            let timestamp: DateTime<Utc> = ts_str
+                .parse()
+                .map_err(|e| StorageError::Database(format!("bad timestamp: {e}")))?;
+            let mut raw_scores = HashMap::new();
+            raw_scores.insert("frequency".to_string(), freq as f64);
+            raw_scores.insert("markov_candidate".to_string(), 1.0);
+            results.push(CommandCandidate {
+                command: Command { command: cmd, cwd, repo, timestamp, exit_code, session_id },
+                raw_scores,
+            });
+        }
         Ok(results)
     }
 
@@ -513,14 +589,37 @@ impl HistoryStore for SqliteStore {
 
             let search_limit = query.candidate_pool_size.unwrap_or(200);
 
+            // Filter Markov candidates: in prefix mode, only those that start with the typed query.
+            let markov_filtered: Vec<String> = if query.markov_candidates.is_empty() {
+                Vec::new()
+            } else if query.prefix_only {
+                let q = query.query.as_str();
+                query.markov_candidates.iter().filter(|c| c.starts_with(q)).cloned().collect()
+            } else {
+                query.markov_candidates.clone()
+            };
+            let markov_hydrated = if markov_filtered.is_empty() {
+                Vec::new()
+            } else {
+                SqliteStore::hydrate_commands_by_text(&conn, &markov_filtered)?
+            };
+
             // Prefix-only: fast LIKE scan, skip FTS5 and embeddings
             if query.prefix_only {
-                return SqliteStore::prefix_search(&conn, &query, search_limit);
+                let prefix_results = SqliteStore::prefix_search(&conn, &query, search_limit)?;
+                if markov_hydrated.is_empty() {
+                    return Ok(prefix_results);
+                }
+                return Ok(merge_candidates(vec![prefix_results, markov_hydrated]));
             }
 
             // Empty query: return recent commands (no text search needed)
             if query.query.trim().is_empty() {
-                return SqliteStore::recent_commands(&conn, search_limit);
+                let recent = SqliteStore::recent_commands(&conn, search_limit)?;
+                if markov_hydrated.is_empty() {
+                    return Ok(recent);
+                }
+                return Ok(merge_candidates(vec![recent, markov_hydrated]));
             }
 
             let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
@@ -536,25 +635,10 @@ impl HistoryStore for SqliteStore {
             #[cfg(not(feature = "neural-embeddings"))]
             let vec_results: Vec<CommandCandidate> = Vec::new();
 
-            if vec_results.is_empty() {
+            if vec_results.is_empty() && markov_hydrated.is_empty() {
                 return Ok(fts_results);
             }
-
-            let mut merged: HashMap<String, CommandCandidate> = HashMap::new();
-            for c in fts_results {
-                merged.entry(c.command.command.clone()).or_insert(c);
-            }
-            for c in vec_results {
-                merged
-                    .entry(c.command.command.clone())
-                    .and_modify(|existing| {
-                        for (k, v) in &c.raw_scores {
-                            existing.raw_scores.insert(k.clone(), *v);
-                        }
-                    })
-                    .or_insert(c);
-            }
-            Ok(merged.into_values().collect())
+            Ok(merge_candidates(vec![fts_results, vec_results, markov_hydrated]))
         })
         .await
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
@@ -714,6 +798,48 @@ impl HistoryStore for SqliteStore {
 
             let rows = stmt
                 .query_map(params![repo, from_command], |row| {
+                    Ok(Transition {
+                        from_command: row.get(0)?,
+                        to_command: row.get(1)?,
+                        cwd: row.get(2)?,
+                        count: row.get(3)?,
+                    })
+                })
+                .map_err(map_db_err)?;
+
+            let mut transitions = Vec::new();
+            for row in rows {
+                transitions.push(row.map_err(map_db_err)?);
+            }
+            Ok(transitions)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn get_global_transitions(
+        &self,
+        from_command: &str,
+    ) -> Result<Vec<Transition>, StorageError> {
+        let conn = self.conn.clone();
+        let from_command = from_command.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT from_command, to_command, cwd, count
+                     FROM transitions
+                     WHERE from_command = ?1
+                     ORDER BY count DESC",
+                )
+                .map_err(map_db_err)?;
+
+            let rows = stmt
+                .query_map(params![from_command], |row| {
                     Ok(Transition {
                         from_command: row.get(0)?,
                         to_command: row.get(1)?,
@@ -929,6 +1055,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -958,6 +1085,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1046,6 +1174,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_global_transitions() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        // Record transitions in two different repos for the same from_command.
+        // Each unique (repo, cwd, from, to) is a separate row.
+        store.record_transition("/repo-a", "/repo-a/src", "git add .", "git commit").await.unwrap();
+        store.record_transition("/repo-a", "/repo-a/src", "git add .", "git commit").await.unwrap();
+        store.record_transition("/repo-b", "/repo-b/src", "git add .", "git commit").await.unwrap();
+        store.record_transition("/repo-b", "/repo-b/src", "git add .", "git push").await.unwrap();
+
+        // Repo-scoped query returns only that repo's transitions
+        let repo_a = store.get_transitions("/repo-a", "git add .").await.unwrap();
+        assert_eq!(repo_a.len(), 1);
+        assert_eq!(repo_a[0].to_command, "git commit");
+        assert_eq!(repo_a[0].count, 2);
+
+        // Global query returns all rows across repos, ordered by count DESC.
+        // Rows: (repo-a, git commit, count=2), (repo-b, git commit, count=1), (repo-b, git push, count=1)
+        let global = store.get_global_transitions("git add .").await.unwrap();
+        assert_eq!(global.len(), 3);
+        assert_eq!(global[0].to_command, "git commit");
+        assert_eq!(global[0].count, 2); // highest single row count
+        // global_count for "git commit" = 2 + 1 = 3 (summed by scoring engine)
+        let global_commit_total: u64 = global.iter()
+            .filter(|t| t.to_command == "git commit")
+            .map(|t| t.count)
+            .sum();
+        assert_eq!(global_commit_total, 3);
+        let global_total: u64 = global.iter().map(|t| t.count).sum();
+        assert_eq!(global_total, 4); // 2 + 1 + 1
+    }
+
+    #[tokio::test]
     async fn test_fts5_search_returns_ranked_results() {
         let store = SqliteStore::open_in_memory().unwrap();
 
@@ -1070,6 +1231,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1101,6 +1263,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1129,6 +1292,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1156,6 +1320,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1179,6 +1344,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1247,6 +1413,7 @@ mod tests {
             limit: 5,
             candidate_pool_size: Some(15),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1261,6 +1428,7 @@ mod tests {
             limit: 1,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results2 = store.search_commands(&query2).await.unwrap();
@@ -1353,6 +1521,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1398,6 +1567,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1433,6 +1603,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1468,6 +1639,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1512,6 +1684,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: false,
+            markov_candidates: Vec::new(),
         };
 
         let results = store.search_commands(&query).await.unwrap();
@@ -1543,6 +1716,7 @@ mod tests {
             limit: 10,
             candidate_pool_size: Some(200),
             prefix_only: true,
+            markov_candidates: Vec::new(),
         };
         let results = store.search_commands(&query).await.unwrap();
         // Only "git *" commands should match
@@ -1553,6 +1727,7 @@ mod tests {
         let query2 = SearchQuery {
             query: "status".to_string(),
             prefix_only: true,
+            markov_candidates: Vec::new(),
             ..query
         };
         let results2 = store.search_commands(&query2).await.unwrap();

@@ -62,6 +62,13 @@ pub trait HistoryStore: Send + Sync {
         from_command: &str,
     ) -> Result<Vec<Transition>, StorageError>;
 
+    /// Get all known transitions from a given command across ALL repos and cwds.
+    /// Used as the global prior for Bayesian shrinkage when a repo has sparse history.
+    async fn get_global_transitions(
+        &self,
+        from_command: &str,
+    ) -> Result<Vec<Transition>, StorageError>;
+
     /// Count the total number of stored commands.
     async fn count_commands(&self) -> Result<u64, StorageError>;
 

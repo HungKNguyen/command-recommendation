@@ -66,6 +66,62 @@ impl Default for ScoringWeights {
     }
 }
 
+/// `[scoring]` config section: three independent weight profiles, one per
+/// interaction mode. Each profile is a fully-specified `ScoringWeights`; there
+/// is no inheritance between profiles. If a subtable is omitted entirely, its
+/// per-mode default applies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoringConfig {
+    #[serde(default = "default_search_overlay_weights")]
+    pub search_overlay: ScoringWeights,
+    #[serde(default = "default_ghost_text_weights")]
+    pub ghost_text: ScoringWeights,
+    #[serde(default = "default_predict_next_weights")]
+    pub predict_next: ScoringWeights,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self {
+            search_overlay: default_search_overlay_weights(),
+            ghost_text: default_ghost_text_weights(),
+            predict_next: default_predict_next_weights(),
+        }
+    }
+}
+
+impl ScoringConfig {
+    /// Weights used for the search overlay (default Ctrl-G binding).
+    pub fn search_overlay_weights(&self) -> &ScoringWeights { &self.search_overlay }
+    /// Weights used for ghost text (inline prefix completion).
+    pub fn ghost_text_weights(&self) -> &ScoringWeights { &self.ghost_text }
+    /// Weights used for post-command predict-next.
+    pub fn predict_next_weights(&self) -> &ScoringWeights { &self.predict_next }
+}
+
+fn default_search_overlay_weights() -> ScoringWeights {
+    ScoringWeights::default()
+}
+
+fn default_ghost_text_weights() -> ScoringWeights {
+    ScoringWeights {
+        recency_weight: 2.0,
+        fuzzy_match_weight: 2.0,
+        markov_weight: 1.5,
+        ..ScoringWeights::default()
+    }
+}
+
+fn default_predict_next_weights() -> ScoringWeights {
+    ScoringWeights {
+        recency_weight: 0.5,
+        frequency_weight: 0.5,
+        fuzzy_match_weight: 0.0,
+        markov_weight: 4.0,
+        ..ScoringWeights::default()
+    }
+}
+
 /// Data retention configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetentionConfig {
@@ -93,7 +149,7 @@ impl Default for RetentionConfig {
 /// Feature toggles for shell plugin behavior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureToggles {
-    /// Enable/disable the Ctrl-G search overlay.
+    /// Enable/disable the search overlay (default Ctrl-G binding).
     #[serde(default = "default_true")]
     pub enable_overlay: bool,
     /// Enable/disable post-command predictions.
@@ -138,7 +194,7 @@ pub struct Config {
     pub debounce_ms: u64,
 
     #[serde(default)]
-    pub scoring: ScoringWeights,
+    pub scoring: ScoringConfig,
 
     #[serde(default)]
     pub retention: RetentionConfig,
@@ -200,7 +256,7 @@ impl Default for Config {
             socket_path: default_socket_path(),
             keybinding: default_keybinding(),
             debounce_ms: default_debounce_ms(),
-            scoring: ScoringWeights::default(),
+            scoring: ScoringConfig::default(),
             retention: RetentionConfig::default(),
             features: FeatureToggles::default(),
         }
@@ -339,7 +395,7 @@ mongodb_connection_string = "mongodb+srv://user:pass@cluster.example.com/db"
         writeln!(
             f,
             r#"
-[scoring]
+[scoring.search_overlay]
 repo_weight = 5.0
 embedding_weight = 0.0
 fuzzy_match_weight = 10.0
@@ -348,11 +404,12 @@ fuzzy_match_weight = 10.0
         .unwrap();
 
         let config = Config::load_from(f.path()).unwrap();
-        assert!((config.scoring.repo_weight - 5.0).abs() < f64::EPSILON);
-        assert!((config.scoring.embedding_weight - 0.0).abs() < f64::EPSILON);
-        assert!((config.scoring.fuzzy_match_weight - 10.0).abs() < f64::EPSILON);
-        // Unset fields use defaults
-        assert!((config.scoring.cwd_weight - 2.0).abs() < f64::EPSILON);
+        let so = &config.scoring.search_overlay;
+        assert!((so.repo_weight - 5.0).abs() < f64::EPSILON);
+        assert!((so.embedding_weight - 0.0).abs() < f64::EPSILON);
+        assert!((so.fuzzy_match_weight - 10.0).abs() < f64::EPSILON);
+        // Unset fields fall back to per-field defaults.
+        assert!((so.cwd_weight - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -429,6 +486,53 @@ mongodb_database_name = "my_custom_db"
     }
 
     #[test]
+    fn test_scoring_config_independent_profiles() {
+        // Setting one profile must NOT affect the others. No inheritance.
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+[scoring.ghost_text]
+markov_weight = 0.5
+fuzzy_match_weight = 9.0
+"#
+        )
+        .unwrap();
+
+        let config = Config::load_from(f.path()).unwrap();
+
+        // ghost_text reflects the values we set; missing fields fall back to per-field defaults
+        let ghost = config.scoring.ghost_text_weights();
+        assert!((ghost.markov_weight - 0.5).abs() < f64::EPSILON);
+        assert!((ghost.fuzzy_match_weight - 9.0).abs() < f64::EPSILON);
+        assert!((ghost.repo_weight - 3.0).abs() < f64::EPSILON);
+
+        // search_overlay and predict_next are untouched — they use their per-mode defaults.
+        let so = config.scoring.search_overlay_weights();
+        assert!((so.markov_weight - 2.5).abs() < f64::EPSILON);
+        assert!((so.fuzzy_match_weight - 1.5).abs() < f64::EPSILON);
+
+        let pn = config.scoring.predict_next_weights();
+        assert!((pn.markov_weight - 4.0).abs() < f64::EPSILON);
+        assert!((pn.fuzzy_match_weight - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_scoring_config_defaults_when_subtables_omitted() {
+        // No [scoring.*] subtables — each profile uses its per-mode default.
+        let config = Config::default();
+        let so = config.scoring.search_overlay_weights();
+        let ghost = config.scoring.ghost_text_weights();
+        let pn = config.scoring.predict_next_weights();
+        assert!((so.markov_weight - 2.5).abs() < f64::EPSILON);
+        assert!((ghost.markov_weight - 1.5).abs() < f64::EPSILON);
+        assert!((ghost.recency_weight - 2.0).abs() < f64::EPSILON);
+        assert!((pn.markov_weight - 4.0).abs() < f64::EPSILON);
+        assert!((pn.fuzzy_match_weight - 0.0).abs() < f64::EPSILON);
+        assert!((pn.recency_weight - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn test_full_config_toml() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(
@@ -438,7 +542,7 @@ backend = "sqlite"
 keybinding = "ctrl-g"
 debounce_ms = 200
 
-[scoring]
+[scoring.search_overlay]
 repo_weight = 1.0
 cwd_weight = 1.0
 recency_weight = 1.0
@@ -462,7 +566,7 @@ enable_ghost_text = false
 
         let config = Config::load_from(f.path()).unwrap();
         assert_eq!(config.debounce_ms, 200);
-        assert!((config.scoring.repo_weight - 1.0).abs() < f64::EPSILON);
+        assert!((config.scoring.search_overlay.repo_weight - 1.0).abs() < f64::EPSILON);
         assert_eq!(config.retention.max_commands, 10000);
         assert!(!config.features.enable_ghost_text);
     }

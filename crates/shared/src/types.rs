@@ -41,6 +41,11 @@ pub struct SearchQuery {
     /// When true, skip FTS5/embedding search and use a fast LIKE prefix scan instead.
     #[serde(default)]
     pub prefix_only: bool,
+    /// Extra candidate commands (e.g., Markov transition targets) to hydrate
+    /// from the `commands` table and union into the search candidate pool.
+    /// In prefix_only mode, only those starting with `query` are kept.
+    #[serde(default)]
+    pub markov_candidates: Vec<String>,
 }
 
 /// A scored command recommendation.

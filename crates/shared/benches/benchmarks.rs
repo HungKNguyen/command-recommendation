@@ -178,6 +178,7 @@ fn scoring_context(query: &str) -> ScoringContext {
             Transition { from_command: "prev".into(), to_command: "git commit -m 'wip'".into(), cwd: cwd.clone(), count: 5 },
             Transition { from_command: "prev".into(), to_command: "cargo clippy".into(), cwd, count: 2 },
         ],
+        global_markov_transitions: Vec::new(),
         weights: ScoringWeights::default(),
     }
 }
@@ -209,6 +210,7 @@ fn make_query(query: &str) -> SearchQuery {
         limit: 10,
         candidate_pool_size: Some(200),
         prefix_only: false,
+        markov_candidates: Vec::new(),
     }
 }
 
@@ -392,6 +394,7 @@ fn bench_search_and_score(c: &mut Criterion) {
             Transition { from_command: "prev".into(), to_command: "git commit -m 'wip'".into(), cwd: bench_cwd.clone(), count: 4 },
             Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: bench_cwd, count: 2 },
         ],
+        global_markov_transitions: Vec::new(),
         weights: ScoringWeights::default(),
     };
 
@@ -661,6 +664,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             limit: 10,
             candidate_pool_size: Some(200),
         prefix_only: false,
+        markov_candidates: Vec::new(),
         };
 
         group.bench_function(format!("search/q={query_name}/5000"), |b| {
@@ -682,6 +686,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             limit: 10,
             candidate_pool_size: Some(200),
         prefix_only: false,
+        markov_candidates: Vec::new(),
         };
 
         group.bench_function("search/empty_query/5000", |b| {
@@ -708,6 +713,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             limit: 10,
             candidate_pool_size: Some(200),
         prefix_only: false,
+        markov_candidates: Vec::new(),
         };
 
         group.bench_function("vs_rust/pipeline/5000", |b| {
@@ -740,6 +746,7 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             limit: 10,
             candidate_pool_size: Some(200),
         prefix_only: false,
+        markov_candidates: Vec::new(),
         };
 
         group.bench_function("search/no_markov/5000", |b| {

@@ -168,6 +168,9 @@ _command_rec_prompt_command() {
 
     _command_rec_send "$json"
 
+    # Track for Markov context in subsequent overlay / ghost-text queries.
+    _command_rec_last_cmd="$cmd"
+
     _command_rec_capturing=0
 
     if [[ "$COMMAND_REC_ENABLE_PREDICTIONS" == "true" ]]; then
@@ -205,7 +208,7 @@ elif [[ "$PROMPT_COMMAND" != *"_command_rec_prompt_command"* ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Ctrl-G overlay: interactive fuzzy search of command history
+# Search overlay: interactive fuzzy search of command history (default Ctrl-G)
 # ---------------------------------------------------------------------------
 
 # Send a query to daemon and return the response (synchronous, bidirectional).
@@ -310,7 +313,14 @@ _command_rec_overlay_fetch() {
         repo_json="null"
     fi
 
-    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":20}"
+    local prev_json="null"
+    if [[ -n "$_command_rec_last_cmd" ]]; then
+        local escaped_prev
+        escaped_prev="$(_command_rec_json_escape "$_command_rec_last_cmd")"
+        prev_json="\"$escaped_prev\""
+    fi
+
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":$prev_json,\"limit\":20}"
 
     local response
     response="$(_command_rec_query "$request")"
@@ -401,7 +411,7 @@ _command_rec_overlay_render() {
     printf '\n\e[2m  %d result(s)\e[0m\n' "$_crec_count" >/dev/tty
 }
 
-# The function that opens the Ctrl-G overlay (called via bind -x).
+# The function that opens the search overlay (called via bind -x).
 _command_rec_overlay() {
     [[ -S "$COMMAND_REC_SOCKET" ]] || return
 
@@ -685,7 +695,14 @@ _command_rec_prefix_search() {
         repo_json="\"$escaped_repo\""
     fi
 
-    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1,\"prefix_only\":true}"
+    local prev_json="null"
+    if [[ -n "$_command_rec_last_cmd" ]]; then
+        local escaped_prev
+        escaped_prev="$(_command_rec_json_escape "$_command_rec_last_cmd")"
+        prev_json="\"$escaped_prev\""
+    fi
+
+    local request="{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":$prev_json,\"limit\":1,\"prefix_only\":true}"
 
     local response
     response="$(_command_rec_query "$request")"

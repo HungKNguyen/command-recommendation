@@ -164,7 +164,7 @@ HTML reports are generated in `target/criterion/`. Open `target/criterion/report
 | `fuzzy_match_score`           | Per-call fuzzy text matching                                                            | No                                               |
 | `save_command`                | SQLite insert + FTS5 trigger                                                            | No (in-memory)                                   |
 | `fts5_search`                 | FTS5 search at 1k/10k/50k rows × 6 query types                                          | No (in-memory)                                   |
-| `empty_query`                 | Recent commands path (Ctrl-G on open) at 1k/10k/50k rows                                | No (in-memory)                                   |
+| `empty_query`                 | Recent commands path (search overlay on open) at 1k/10k/50k rows                        | No (in-memory)                                   |
 | `search_and_score`            | Full pipeline: FTS5 retrieval + scoring at 1k/10k/50k rows                              | No (in-memory)                                   |
 | `record_transition`           | Markov transition upsert                                                                | No (in-memory)                                   |
 | `embedding_inference`         | Model inference latency by query length                                                 | No (needs `neural-embeddings` feature)           |

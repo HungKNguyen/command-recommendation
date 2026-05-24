@@ -21,9 +21,11 @@ pub struct ScoringContext {
     /// The current time (for recency scoring).
     pub now: DateTime<Utc>,
     /// Markov transitions from the previous command (all cwds in the repo).
-    /// The scorer blends cwd-specific and repo-level probabilities using
-    /// Bayesian shrinkage: α * P(cwd) + (1-α) * P(repo), where α = C/R.
+    /// Used for the CWD→repo blend: α_cwd = cwd_total / repo_total.
     pub markov_transitions: Vec<Transition>,
+    /// Markov transitions from the previous command across ALL repos (global prior).
+    /// Used for the repo→global blend: α_repo = repo_total / global_total.
+    pub global_markov_transitions: Vec<Transition>,
     /// Configurable scoring weights.
     pub weights: ScoringWeights,
 }
@@ -58,6 +60,62 @@ pub fn score_candidates(
         .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
     recommendations
+}
+
+/// Compute the 3-level Markov blend score for a single candidate command.
+///
+/// Uses Bayesian shrinkage with independent priors at each level:
+///   Level 1 (CWD → repo): prior = repo excluding current cwd
+///   Level 2 (repo → global): prior = global excluding current repo
+///
+/// `repo_transitions`   — from `get_transitions(repo, prev_cmd)`: all rows for current repo
+/// `global_transitions` — from `get_global_transitions(prev_cmd)`: all rows across all repos
+pub fn markov_blend_score(
+    cmd: &str,
+    current_cwd: &str,
+    repo_transitions: &[Transition],
+    global_transitions: &[Transition],
+) -> f64 {
+    let repo_total: u64 = repo_transitions.iter().map(|t| t.count).sum();
+    let global_total: u64 = global_transitions.iter().map(|t| t.count).sum();
+
+    if repo_total == 0 && global_total == 0 {
+        return 0.0;
+    }
+
+    // Level 1: CWD → repo (prior = repo excl. current cwd)
+    let cwd_total: u64 = repo_transitions.iter()
+        .filter(|t| t.cwd == current_cwd)
+        .map(|t| t.count).sum();
+    let repo_count: u64 = repo_transitions.iter()
+        .filter(|t| t.to_command == cmd)
+        .map(|t| t.count).sum();
+    let cwd_count: u64 = repo_transitions.iter()
+        .filter(|t| t.to_command == cmd && t.cwd == current_cwd)
+        .map(|t| t.count).sum();
+
+    let repo_excl_total = repo_total - cwd_total;
+    let repo_excl_count = repo_count - cwd_count;
+
+    let alpha_cwd = if repo_total > 0 { cwd_total as f64 / repo_total as f64 } else { 0.0 };
+    let cwd_prob = if cwd_total > 0 { cwd_count as f64 / cwd_total as f64 } else { 0.0 };
+    let repo_excl_prob = if repo_excl_total > 0 { repo_excl_count as f64 / repo_excl_total as f64 } else { 0.0 };
+    let blended_local = alpha_cwd * cwd_prob + (1.0 - alpha_cwd) * repo_excl_prob;
+
+    // Level 2: repo → global (prior = global excl. current repo)
+    if global_total == 0 {
+        blended_local
+    } else {
+        let global_count: u64 = global_transitions.iter()
+            .filter(|t| t.to_command == cmd)
+            .map(|t| t.count).sum();
+        let global_excl_total = global_total - repo_total;
+        let global_excl_count = global_count - repo_count;
+
+        let alpha_repo = repo_total as f64 / global_total as f64;
+        let global_excl_prob = if global_excl_total > 0 { global_excl_count as f64 / global_excl_total as f64 } else { 0.0 };
+        alpha_repo * blended_local + (1.0 - alpha_repo) * global_excl_prob
+    }
 }
 
 fn score_single(
@@ -105,43 +163,13 @@ fn score_single(
     let fuzzy_score = fuzzy_match_score(&context.query, &candidate.command.command);
     breakdown.insert("fuzzy_match".to_string(), fuzzy_score * w.fuzzy_match_weight);
 
-    // 6. Markov chain: blended cwd-specific and repo-level transition probabilities.
-    // Uses Bayesian shrinkage: α * P(cwd) + (1-α) * P(repo), where α = C/R
-    // (C = cwd total transitions, R = repo total transitions).
-    let markov_score = if context.markov_transitions.is_empty() {
-        0.0
-    } else {
-        let cmd = &candidate.command.command;
-        let current_cwd = &context.current_cwd;
-
-        // R = total transitions from previous_command in this repo (all cwds)
-        let repo_total: u64 = context.markov_transitions.iter().map(|t| t.count).sum();
-        // C = total transitions from this cwd only
-        let cwd_total: u64 = context.markov_transitions.iter()
-            .filter(|t| t.cwd == *current_cwd)
-            .map(|t| t.count).sum();
-        // r = transitions to this candidate across all cwds
-        let repo_count: u64 = context.markov_transitions.iter()
-            .filter(|t| t.to_command == *cmd)
-            .map(|t| t.count).sum();
-        // c = transitions to this candidate from this cwd
-        let cwd_count: u64 = context.markov_transitions.iter()
-            .filter(|t| t.to_command == *cmd && t.cwd == *current_cwd)
-            .map(|t| t.count).sum();
-
-        if repo_total == 0 {
-            0.0
-        } else {
-            let alpha = cwd_total as f64 / repo_total as f64;
-            let repo_prob = repo_count as f64 / repo_total as f64;
-            let cwd_prob = if cwd_total > 0 {
-                cwd_count as f64 / cwd_total as f64
-            } else {
-                0.0
-            };
-            alpha * cwd_prob + (1.0 - alpha) * repo_prob
-        }
-    };
+    // 6. Markov chain: 3-level Bayesian shrinkage — CWD → repo → global.
+    let markov_score = markov_blend_score(
+        &candidate.command.command,
+        &context.current_cwd,
+        &context.markov_transitions,
+        &context.global_markov_transitions,
+    );
     breakdown.insert("markov".to_string(), markov_score * w.markov_weight);
 
     // 7. Embedding similarity: use raw backend score if available
@@ -244,6 +272,7 @@ mod tests {
             query: "cargo".to_string(),
             now: Utc::now(),
             markov_transitions: Vec::new(),
+            global_markov_transitions: Vec::new(),
             weights: ScoringWeights {
                 embedding_weight: 0.0,
                 ..ScoringWeights::default()
@@ -388,6 +417,7 @@ mod tests {
             query: "ls".to_string(),
             now: Utc::now(),
             markov_transitions: Vec::new(),
+            global_markov_transitions: Vec::new(),
             weights: ScoringWeights { embedding_weight: 0.0, ..ScoringWeights::default() },
         };
         let candidates = vec![make_candidate("ls -la", "/home/user", None, 0, 1.0)];
@@ -482,6 +512,59 @@ mod tests {
         // Markov boost (2.5) should push cargo run above cargo build despite lower cwd/recency
         let run_score = results.iter().find(|r| r.command == "cargo run").unwrap();
         assert!(run_score.score_breakdown["markov"] > 0.0);
+    }
+
+    #[test]
+    fn test_markov_global_fallback_for_new_repo() {
+        // New repo has zero local transitions — should fall back to global distribution.
+        let mut ctx = default_context();
+        ctx.markov_transitions = vec![]; // new repo, no history
+        ctx.global_markov_transitions = vec![
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8 },
+            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2 },
+        ];
+
+        let candidates = vec![
+            make_candidate("git commit", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+            make_candidate("git push", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        let commit = results.iter().find(|r| r.command == "git commit").unwrap();
+        let push = results.iter().find(|r| r.command == "git push").unwrap();
+
+        // Both should get non-zero Markov scores from global prior
+        assert!(commit.score_breakdown["markov"] > 0.0);
+        assert!(push.score_breakdown["markov"] > 0.0);
+        // Global distribution: 8/10 vs 2/10 — commit should rank higher
+        assert!(commit.score_breakdown["markov"] > push.score_breakdown["markov"]);
+    }
+
+    #[test]
+    fn test_markov_global_blends_with_local() {
+        // Repo has local history that agrees with global — local signal strengthens.
+        let mut ctx = default_context();
+        ctx.markov_transitions = vec![
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3 },
+        ];
+        ctx.global_markov_transitions = vec![
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8 },
+            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2 },
+            // Include the repo-local row too (global is a superset)
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3 },
+        ];
+
+        let candidates = vec![
+            make_candidate("git commit", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+            make_candidate("git push", "/my-repo/src", Some("/my-repo"), 1, 1.0),
+        ];
+
+        let results = score_candidates(candidates, &ctx);
+        let commit = results.iter().find(|r| r.command == "git commit").unwrap();
+        let push = results.iter().find(|r| r.command == "git push").unwrap();
+
+        // commit should score higher than push in both local and global
+        assert!(commit.score_breakdown["markov"] > push.score_breakdown["markov"]);
     }
 
     fn make_candidate_with_embedding(

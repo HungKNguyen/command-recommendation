@@ -154,9 +154,9 @@ async fn async_daemon(config: Config) {
                         let store = store.clone();
                         let backend_name = backend_name.clone();
                         let session_tracker = session_tracker.clone();
-                        let scoring_weights = config.scoring.clone();
+                        let scoring = config.scoring.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, store, &backend_name, session_tracker, scoring_weights).await;
+                            handle_connection(stream, store, &backend_name, session_tracker, scoring).await;
                         });
                     }
                     Err(e) => {
@@ -195,7 +195,7 @@ pub(crate) async fn handle_connection(
     store: Arc<dyn command_rec_shared::HistoryStore>,
     backend_name: &str,
     session_tracker: SessionTracker,
-    scoring_weights: command_rec_shared::ScoringWeights,
+    scoring: command_rec_shared::ScoringConfig,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
@@ -223,7 +223,7 @@ pub(crate) async fn handle_connection(
                             &store,
                             backend_name,
                             &session_tracker,
-                            &scoring_weights,
+                            &scoring,
                         )
                         .await
                     }

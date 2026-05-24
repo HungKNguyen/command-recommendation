@@ -35,7 +35,7 @@ Note: repo and cwd are **not** used as database filters. The retrieval phase ret
 
 ### Empty query (no input yet)
 
-When the query is empty — e.g., when the Ctrl-G overlay first opens before you've typed anything — FTS5 has nothing to search for. Instead, the store switches to a **recent commands** path that bypasses text search entirely:
+When the query is empty — e.g., when the search overlay first opens before you've typed anything — FTS5 has nothing to search for. Instead, the store switches to a **recent commands** path that bypasses text search entirely:
 
 ```rust
 // crates/shared/src/sqlite_store.rs — search_commands()
@@ -289,49 +289,63 @@ repo: my-project, cwd: /my-project/backend
 
 The transitions are stored in a `transitions` table with `(repo, cwd, from_command, to_command, count)` and a unique constraint. The daemon tracks the previous command per session so it doesn't create cross-session transitions.
 
-### Bayesian Blending of CWD and Repo Probabilities
+### 3-Level Bayesian Shrinkage: CWD → Repo → Global
 
-Rather than hard-filtering by `cwd`, the scorer **blends** directory-specific and repo-wide probabilities using Bayesian shrinkage:
+Rather than hard-filtering by `cwd`, the scorer uses **3-level Bayesian shrinkage** to blend directory-specific, repo-wide, and cross-repo probabilities:
 
 ```
-α = C / R                                      (confidence in cwd-specific data)
-markov_score = α × (c / C) + (1 - α) × (r / R)
+α_cwd  = C / R                                     (confidence in cwd vs repo)
+α_repo = R / G                                     (confidence in repo vs global)
+
+p_cwd         = c / C               (0 if C = 0)
+p_repo_excl   = (r − c) / (R − C)  (other cwds only — independent prior for level 1)
+p_global_excl = (g − r) / (G − R)  (other repos only — independent prior for level 2)
+
+blended_local = α_cwd × p_cwd + (1 − α_cwd) × p_repo_excl
+markov_score  = α_repo × blended_local + (1 − α_repo) × p_global_excl
 ```
 
 Where:
 
 - `R` = total transitions from the previous command in this repo (all cwds)
 - `C` = total transitions from the previous command in this repo AND this cwd
+- `G` = total transitions from the previous command across ALL repos (superset of R)
 - `r` = transitions to this candidate across all cwds in the repo
 - `c` = transitions to this candidate from this specific cwd
+- `g` = transitions to this candidate across all repos
+
+Each prior excludes the data of the level it anchors, keeping likelihood and prior independent as required by correct Bayesian shrinkage.
 
 **How it behaves:**
 
-- **New directory** (C = 0): α = 0 → pure repo-level probability `r/R`
-- **Established directory** (C ≈ R): α ≈ 1 → mostly cwd-specific probability `c/C`
-- **Smooth transition** — no abrupt cutoffs as data accumulates
+| Situation                      | α_cwd | α_repo | Effective prior                            |
+| ------------------------------ | ----- | ------ | ------------------------------------------ |
+| New repo, new cwd (R=0, G>0)   | 0     | 0      | Pure `p_global_excl`                       |
+| Known repo, new cwd (C=0, R>0) | 0     | R/G    | `p_repo_excl` blended with `p_global_excl` |
+| Known repo, known cwd          | C/R   | R/G    | All three levels                           |
+| No data anywhere (G=0)         | —     | —      | Score 0                                    |
 
 **Default weight:** 2.5 (second strongest signal)
 
 ```rust
 // crates/shared/src/scoring/mod.rs — score_single()
 
-let repo_total: u64 = context.markov_transitions.iter().map(|t| t.count).sum();
-let cwd_total: u64 = context.markov_transitions.iter()
-    .filter(|t| t.cwd == *current_cwd)
-    .map(|t| t.count).sum();
-let repo_count: u64 = context.markov_transitions.iter()
-    .filter(|t| t.to_command == *cmd)
-    .map(|t| t.count).sum();
-let cwd_count: u64 = context.markov_transitions.iter()
-    .filter(|t| t.to_command == *cmd && t.cwd == *current_cwd)
-    .map(|t| t.count).sum();
+let repo_excl_total = repo_total - cwd_total;
+let repo_excl_count = repo_count - cwd_count;
 
-let alpha = cwd_total as f64 / repo_total as f64;
-let repo_prob = repo_count as f64 / repo_total as f64;
+let alpha_cwd = if repo_total > 0 { cwd_total as f64 / repo_total as f64 } else { 0.0 };
 let cwd_prob = if cwd_total > 0 { cwd_count as f64 / cwd_total as f64 } else { 0.0 };
-let markov_score = alpha * cwd_prob + (1.0 - alpha) * repo_prob;
+let repo_excl_prob = if repo_excl_total > 0 { repo_excl_count as f64 / repo_excl_total as f64 } else { 0.0 };
+let blended_local = alpha_cwd * cwd_prob + (1.0 - alpha_cwd) * repo_excl_prob;
+
+let global_excl_total = global_total - repo_total;
+let global_excl_count = global_count - repo_count;
+let alpha_repo = repo_total as f64 / global_total as f64;
+let global_excl_prob = if global_excl_total > 0 { global_excl_count as f64 / global_excl_total as f64 } else { 0.0 };
+alpha_repo * blended_local + (1.0 - alpha_repo) * global_excl_prob
 ```
+
+The handler fetches both repo-scoped and global transitions concurrently (`tokio::join!`) before scoring. The global query omits the repo filter: `WHERE from_command = ?` (vs repo query's `WHERE repo = ? AND from_command = ?`).
 
 If there's no previous command (e.g., first command in a session, or the shell plugin didn't send it), the markov score is 0 for all candidates.
 
@@ -410,25 +424,21 @@ The defaults are designed for a general developer workflow. Most people won't ne
 
 ## Signal use by user interaction
 
-| Signal                   | Ghost text | Predict next    | Ctrl-G overlay   |
-| ------------------------ | ---------- | --------------- | ---------------- |
-| **Retrieval**            |            |                 |                  |
-| Prefix LIKE scan         | ✓          | ✗               | ✗                |
-| FTS5 full-text           | ✗          | ✗               | ✓                |
-| Embeddings (semantic)    | ✗          | ✗               | ✓ (feature flag) |
-| Markov transition table  | ✗          | ✓ (sole source) | ✗                |
-| Recent commands fallback | ✗          | ✗               | ✓ (empty query)  |
-| **Scoring**              |            |                 |                  |
-| Recency                  | ✓          | ✗               | ✓                |
-| Frequency                | ✓          | ✗               | ✓                |
-| Repo match               | ✓          | scoped¹         | ✓                |
-| CWD match                | ✓          | ✗               | ✓                |
-| Fuzzy match              | ✓          | ✗               | ✓                |
-| FTS5 rank                | ✗          | ✗               | ✓                |
-| Markov weight            | ✗          | raw ratio²      | ✗                |
+All three modes now run through the same `score_candidates` engine, so every scoring signal fires in every mode. The differences are (a) which retrieval sources fill the candidate pool, and (b) which independent weight profile applies (`[scoring.search_overlay]`, `[scoring.ghost_text]`, or `[scoring.predict_next]` — see README for full defaults).
 
-¹ Repo is used as a lookup key for `get_transitions(repo, prev_cmd)`, not a scoring weight — different repos have separate Markov tables.
+| Signal                                  | Ghost text                     | Predict next                             | Search overlay   |
+| --------------------------------------- | ------------------------------ | ---------------------------------------- | ---------------- |
+| **Retrieval**                           |                                |                                          |                  |
+| Prefix LIKE scan                        | ✓                              | ✗                                        | ✗                |
+| FTS5 full-text                          | ✗                              | ✗                                        | ✓                |
+| Embeddings (semantic)                   | ✗                              | ✗                                        | ✓ (feature flag) |
+| Markov transition table (pool seed)     | ✓ (filtered by typed prefix)   | ✓ (primary, query is empty)              | ✓                |
+| Recent commands fallback                | ✗                              | ✓ (empty query path)                     | ✓ (empty query)  |
+| **Scoring**                             |                                |                                          |                  |
+| Recency, Frequency, Repo, CWD, Fuzzy    | ✓                              | ✓                                        | ✓                |
+| Markov (3-level Bayesian blend¹)        | ✓                              | ✓                                        | ✓                |
+| **Default weight profile (key fields)** | markov 1.5, fuzzy 2.0, rec 2.0 | markov 4.0, fuzzy 0.0, rec 0.5, freq 0.5 | markov 2.5, fuzzy 1.5, rec 1.5 |
 
-² Predict next bypasses `score_candidates` entirely, scoring is purely `count / total_transitions`.
+¹ The 3-level Bayesian shrinkage (CWD → repo → global) is shared by all three modes: the scoring engine receives the same `markov_transitions` + `global_markov_transitions` slices regardless of mode, and `markov_blend_score` computes the identical formula. Only the `markov_weight` (and the other weights in each profile) differ between modes.
 
-The key gap you noticed falls out directly from the table: ghost text and predict next share zero signals. Ghost text is recency/frequency over prefix-matched history; predict next is sequence probability from the Markov table. They're independent by design, which is why they can disagree even on the same prefix.
+Ghost text and predict next now rank the same way structurally; they differ in (a) what gets into the candidate pool (prefix-matched commands vs. recent commands + Markov targets) and (b) which weights dominate (fuzzy/recency for ghost text, Markov for predict next).

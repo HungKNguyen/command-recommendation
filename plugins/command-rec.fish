@@ -177,6 +177,9 @@ function _command_rec_postexec --on-event fish_postexec
 
     _command_rec_capture "$cmd" "$exit_code"
 
+    # Track for Markov context in subsequent overlay / ghost-text queries.
+    set -g _command_rec_last_cmd "$cmd"
+
     # Fetch predictions for the next command (synchronous, < 10ms)
     if test "$COMMAND_REC_ENABLE_PREDICTIONS" = "true"
         _command_rec_fetch_predictions "$cmd"
@@ -185,7 +188,7 @@ function _command_rec_postexec --on-event fish_postexec
 end
 
 # ---------------------------------------------------------------------------
-# Ctrl-G overlay: interactive fuzzy search of command history
+# Search overlay: interactive fuzzy search of command history (default Ctrl-G)
 # ---------------------------------------------------------------------------
 
 # Send a query to daemon and return the response (synchronous, bidirectional).
@@ -279,7 +282,13 @@ function _command_rec_overlay_fetch
         set repo_json "\"$escaped_repo\""
     end
 
-    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":20}"
+    set -l prev_json "null"
+    if test -n "$_command_rec_last_cmd"
+        set -l escaped_prev (_command_rec_json_escape "$_command_rec_last_cmd")
+        set prev_json "\"$escaped_prev\""
+    end
+
+    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_q\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":$prev_json,\"limit\":20}"
 
     set -l response (_command_rec_query "$request")
     test -z "$response"; and return
@@ -376,7 +385,7 @@ function _command_rec_overlay_render
     printf '\n\e[2m  %d result(s)\e[0m\n' "$_crec_fish_count" >/dev/tty
 end
 
-# The function that opens the Ctrl-G overlay.
+# The function that opens the search overlay.
 function _command_rec_overlay
     test -S "$COMMAND_REC_SOCKET"; or return
 
@@ -628,7 +637,13 @@ function _command_rec_prefix_search
         set repo_json "\"$escaped_repo\""
     end
 
-    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":null,\"limit\":1,\"prefix_only\":true}"
+    set -l prev_json "null"
+    if test -n "$_command_rec_last_cmd"
+        set -l escaped_prev (_command_rec_json_escape "$_command_rec_last_cmd")
+        set prev_json "\"$escaped_prev\""
+    end
+
+    set -l request "{\"type\":\"SearchRequest\",\"query\":\"$escaped_prefix\",\"repo\":$repo_json,\"cwd\":\"$escaped_cwd\",\"previous_command\":$prev_json,\"limit\":1,\"prefix_only\":true}"
 
     set -l response (_command_rec_query "$request")
     test -z "$response"; and return

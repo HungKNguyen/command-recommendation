@@ -86,7 +86,7 @@ The plugins need one of these for UNIX socket communication: `socat` (recommende
 
 ### 3. Use it
 
-- **Ctrl-G** — opens the search overlay with your most recent commands, ranked by context. Type to filter, arrow keys to navigate, Enter to select, Escape to cancel.
+- **Search overlay** (default Ctrl-G) — opens with your most recent commands, ranked by context. Type to filter, arrow keys to navigate, Enter to select, Escape to cancel.
 - **Tab** — accepts a post-command prediction (shown after each command you run) or a prefix suggestion.
 - **Right arrow** — accepts inline ghost-text suggestion while typing.
 - Just use your terminal normally — commands are captured automatically.
@@ -163,16 +163,46 @@ debounce_ms = 100
 
 # Scoring weights — tune how recommendations are ranked.
 # Higher weight = more influence on the final score.
-[scoring]
-repo_weight = 3.0              # Boost for commands from the same git repo
-cwd_weight = 2.0               # Boost for commands from the same directory
+#
+# All seven signals fire in all three interaction modes (search overlay, ghost
+# text, predict next). Each mode has its own fully-independent weight profile —
+# there is no inheritance between profiles. If a subtable is omitted entirely,
+# the per-mode defaults shown below apply. If a field within a present subtable
+# is missing, it falls back to the global per-field default (which matches the
+# search_overlay default).
+
+[scoring.search_overlay]
+repo_weight = 3.0               # Boost for commands from the same git repo
+cwd_weight = 2.0                # Boost for commands from the same directory
 recency_weight = 1.5            # Boost for recently-run commands
 frequency_weight = 1.0          # Boost for frequently-run commands
 fuzzy_match_weight = 1.5        # Boost for fuzzy text match against query
 markov_weight = 2.5             # Boost for Markov chain (command sequence) match
-embedding_weight = 2.0          # Boost for embedding similarity (neural-embeddings only)
+embedding_weight = 2.0          # Embedding similarity (neural-embeddings feature only)
 recency_half_life_hours = 24.0  # How fast recency decays (lower = faster decay)
-candidate_pool_size = 200       # Candidates fetched from DB before scoring (all modes)
+candidate_pool_size = 200       # Candidates fetched from DB before scoring
+
+[scoring.ghost_text]
+repo_weight = 3.0
+cwd_weight = 2.0
+recency_weight = 2.0            # Higher than overlay — completions skew toward recent commands
+frequency_weight = 1.0
+fuzzy_match_weight = 2.0        # Higher — prefix match is the primary signal
+markov_weight = 1.5             # Lower — less reliable without full query context
+embedding_weight = 2.0
+recency_half_life_hours = 24.0
+candidate_pool_size = 200
+
+[scoring.predict_next]
+repo_weight = 3.0
+cwd_weight = 2.0
+recency_weight = 0.5            # De-emphasised vs. transition probability
+frequency_weight = 0.5
+fuzzy_match_weight = 0.0        # No text query, so irrelevant
+markov_weight = 4.0             # Primary signal: what command usually follows the last one
+embedding_weight = 2.0
+recency_half_life_hours = 24.0
+candidate_pool_size = 200
 
 # Data retention — automatic cleanup of old commands.
 [retention]
@@ -182,7 +212,7 @@ prune_interval_hours = 24  # How often the daemon checks for pruning (0 = disabl
 
 # Feature toggles — enable/disable shell plugin behaviors.
 [features]
-enable_overlay = true       # Ctrl-G search overlay
+enable_overlay = true       # Search overlay (default Ctrl-G binding)
 enable_predictions = true   # Post-command predictions (hint line after each command)
 enable_ghost_text = true    # Inline prefix suggestions as you type
 ```
@@ -264,9 +294,9 @@ The debug server (`command-rec demo`) shows a toggle between Rust scoring and Mo
 
 Each mode can be independently enabled/disabled in the `[features]` config section.
 
-### Ctrl-G Search (`enable_overlay`)
+### Search Overlay (`enable_overlay`)
 
-Press Ctrl-G (or your configured keybinding) to open a full-screen overlay. It immediately shows your most recent commands, re-ranked by the scoring engine for your current context (repo, directory, Markov chain). Type to filter with fuzzy matching.
+Press the configured key (default Ctrl-G) to open a full-screen overlay. It immediately shows your most recent commands, re-ranked by the scoring engine for your current context (repo, directory, Markov chain). Type to filter with fuzzy matching.
 
 Each result shows:
 

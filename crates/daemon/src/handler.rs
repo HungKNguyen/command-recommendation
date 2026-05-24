@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use command_rec_shared::{
-    score_candidates, Command, IpcRequest, IpcResponse, Recommendation, ScoringContext, SearchQuery,
+    score_candidates, Command, IpcRequest, IpcResponse, ScoringConfig, ScoringContext,
+    ScoringWeights, SearchQuery,
 };
 use tokio::sync::Mutex;
 
@@ -25,7 +26,7 @@ pub async fn process_request(
     store: &Arc<dyn command_rec_shared::HistoryStore>,
     backend_name: &str,
     session_tracker: &SessionTracker,
-    scoring_weights: &command_rec_shared::ScoringWeights,
+    scoring: &ScoringConfig,
 ) -> IpcResponse {
     match request {
         IpcRequest::Status(_) => {
@@ -46,9 +47,14 @@ pub async fn process_request(
             handle_capture_command(capture, store, session_tracker).await
         }
         IpcRequest::SearchRequest(req) => {
-            handle_search_request(req, store, scoring_weights).await
+            let weights = if req.prefix_only {
+                scoring.ghost_text_weights()
+            } else {
+                scoring.search_overlay_weights()
+            };
+            handle_search_request(req, store, weights).await
         }
-        IpcRequest::PredictNext(req) => handle_predict_next(req, store).await,
+        IpcRequest::PredictNext(req) => handle_predict_next(req, store, scoring).await,
     }
 }
 
@@ -109,7 +115,7 @@ async fn handle_capture_command(
 pub async fn handle_search_request(
     mut query: SearchQuery,
     store: &Arc<dyn command_rec_shared::HistoryStore>,
-    scoring_weights: &command_rec_shared::ScoringWeights,
+    scoring_weights: &ScoringWeights,
 ) -> IpcResponse {
     let pool_size = query
         .candidate_pool_size
@@ -122,18 +128,37 @@ pub async fn handle_search_request(
     let current_repo = query.repo.clone();
     let current_cwd = query.cwd.clone().unwrap_or_default();
 
-    let markov_transitions = if let Some(ref prev_cmd) = query.previous_command {
-        let repo = current_repo.as_deref().unwrap_or("");
-        match store.get_transitions(repo, prev_cmd).await {
-            Ok(transitions) => transitions,
-            Err(e) => {
+    let (markov_transitions, global_markov_transitions) =
+        if let Some(ref prev_cmd) = query.previous_command {
+            let repo = current_repo.as_deref().unwrap_or("");
+            let repo_fut = store.get_transitions(repo, prev_cmd);
+            let global_fut = store.get_global_transitions(prev_cmd);
+            let (repo_res, global_res) = tokio::join!(repo_fut, global_fut);
+            let repo_t = repo_res.unwrap_or_else(|e| {
                 tracing::warn!("Failed to get Markov transitions: {e}");
                 Vec::new()
+            });
+            let global_t = global_res.unwrap_or_else(|e| {
+                tracing::warn!("Failed to get global Markov transitions: {e}");
+                Vec::new()
+            });
+            (repo_t, global_t)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    // Seed retrieval with Markov transition targets so high-probability next-commands
+    // can compete in the candidate pool even when text search wouldn't have found them.
+    if !markov_transitions.is_empty() || !global_markov_transitions.is_empty() {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cands: Vec<String> = Vec::new();
+        for t in markov_transitions.iter().chain(global_markov_transitions.iter()) {
+            if seen.insert(t.to_command.clone()) {
+                cands.push(t.to_command.clone());
             }
         }
-    } else {
-        Vec::new()
-    };
+        query.markov_candidates = cands;
+    }
 
     match store.search_commands(&query).await {
         Ok(candidates) => {
@@ -143,6 +168,7 @@ pub async fn handle_search_request(
                 query: query_text,
                 now: chrono::Utc::now(),
                 markov_transitions,
+                global_markov_transitions,
                 weights: scoring_weights.clone(),
             };
             let mut recommendations = score_candidates(candidates, &context);
@@ -158,49 +184,32 @@ pub async fn handle_search_request(
     }
 }
 
-/// Returns the top 3 most likely next commands based on Markov transition
-/// probabilities. Unlike search, this uses raw transition counts and does
-/// not apply configurable scoring weights.
+/// Predict the next likely command after `previous_command` using the full scoring
+/// engine. Retrieval seeds the pool with Markov transition targets so they can
+/// surface even without a text query, and the predict-next weight profile (high
+/// `markov_weight`) elevates them above ambient recent commands.
 async fn handle_predict_next(
     req: command_rec_shared::PredictNext,
     store: &Arc<dyn command_rec_shared::HistoryStore>,
+    scoring: &ScoringConfig,
 ) -> IpcResponse {
-    let repo = req.repo.as_deref().unwrap_or("");
-
-    match store.get_transitions(repo, &req.previous_command).await {
-        Ok(transitions) => {
-            let total_count: u64 = transitions.iter().map(|t| t.count).sum();
-            let mut recommendations: Vec<Recommendation> = transitions
-                .into_iter()
-                .map(|t| {
-                    let score = if total_count > 0 {
-                        t.count as f64 / total_count as f64
-                    } else {
-                        0.0
-                    };
-                    Recommendation {
-                        command: t.to_command,
-                        score,
-                        score_breakdown: HashMap::from([("markov".to_string(), score)]),
-                        repo: None,
-                        timestamp: None,
-                    }
-                })
-                .collect();
-
-            recommendations
-                .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            recommendations.truncate(3);
-
+    let weights = scoring.predict_next_weights();
+    let query = SearchQuery {
+        query: String::new(),
+        repo: req.repo.clone(),
+        cwd: req.cwd.clone(),
+        previous_command: Some(req.previous_command.clone()),
+        limit: 3,
+        candidate_pool_size: Some(weights.candidate_pool_size),
+        prefix_only: false,
+        markov_candidates: Vec::new(),
+    };
+    match handle_search_request(query, store, weights).await {
+        IpcResponse::SearchResponse(sr) => {
             IpcResponse::PredictNextResponse(command_rec_shared::PredictNextResponse {
-                recommendations,
+                recommendations: sr.recommendations,
             })
         }
-        Err(e) => {
-            tracing::error!("Predict next failed: {e}");
-            IpcResponse::Error {
-                message: format!("predict next failed: {e}"),
-            }
-        }
+        other => other,
     }
 }
