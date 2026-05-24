@@ -430,10 +430,16 @@ impl HistoryStore for MongoDbStore {
         } else {
             query.markov_candidates.clone()
         };
-        let markov_hydrated = if markov_filtered.is_empty() {
-            Vec::new()
-        } else {
-            self.hydrate_commands_by_text(&markov_filtered).await.unwrap_or_default()
+
+        // The Markov hydration is independent of any other retrieval source — kick it off
+        // concurrently with the primary search below so it doesn't add to serial latency.
+        // When there are no Markov candidates this resolves instantly to an empty Vec.
+        let hydrate_fut = async {
+            if markov_filtered.is_empty() {
+                Vec::new()
+            } else {
+                self.hydrate_commands_by_text(&markov_filtered).await.unwrap_or_default()
+            }
         };
 
         let merge =
@@ -455,37 +461,41 @@ impl HistoryStore for MongoDbStore {
                 merged.into_values().collect()
             };
 
-        // Prefix-only: fast regex prefix scan, skip text index and embeddings
+        // Prefix-only: fast regex prefix scan, skip text index and embeddings.
         if query.prefix_only {
-            let prefix = self.prefix_search(query, search_limit).await?;
-            return Ok(merge(vec![prefix, markov_hydrated]));
+            let (prefix_res, markov_hydrated) =
+                tokio::join!(self.prefix_search(query, search_limit), hydrate_fut);
+            return Ok(merge(vec![prefix_res?, markov_hydrated]));
         }
 
-        // Empty query: return recent commands (no text search needed)
+        // Empty query: return recent commands (no text search needed).
         if query.query.trim().is_empty() {
-            let recent = self.recent_commands(search_limit).await?;
-            return Ok(merge(vec![recent, markov_hydrated]));
+            let (recent_res, markov_hydrated) =
+                tokio::join!(self.recent_commands(search_limit), hydrate_fut);
+            return Ok(merge(vec![recent_res?, markov_hydrated]));
         }
 
-        let text_results = match self.text_search(query, search_limit).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Text search failed: {e}");
-                Vec::new()
+        // Text path: run text search, vector search, and Markov hydration concurrently.
+        // All three are independent network round-trips against MongoDB; without this
+        // join they'd serialize and dominate end-to-end search latency.
+        let text_fut = self.text_search(query, search_limit);
+        let vec_fut = async {
+            if self.embedder.is_some() {
+                self.vector_search(query, search_limit).await
+            } else {
+                Ok(Vec::new())
             }
         };
+        let (text_res, vec_res, markov_hydrated) = tokio::join!(text_fut, vec_fut, hydrate_fut);
 
-        let vec_results: Vec<CommandCandidate> = if self.embedder.is_some() {
-            match self.vector_search(query, search_limit).await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("Vector search unavailable: {e}");
-                    Vec::new()
-                }
-            }
-        } else {
+        let text_results = text_res.unwrap_or_else(|e| {
+            warn!("Text search failed: {e}");
             Vec::new()
-        };
+        });
+        let vec_results = vec_res.unwrap_or_else(|e| {
+            warn!("Vector search unavailable: {e}");
+            Vec::new()
+        });
 
         Ok(merge(vec![text_results, vec_results, markov_hydrated]))
     }

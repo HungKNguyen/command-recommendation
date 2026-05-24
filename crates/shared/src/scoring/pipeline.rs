@@ -207,7 +207,7 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
                             "repo_count": { "$sum": { "$map": {
                                 "input": { "$filter": {
                                     "input": "$all_transitions", "as": "t",
-                                    "cond": { "$eq": ["$$t.to_command", "$$cmd"] }
+                                    "cond": { "$eq": ["$$t.to_command", "$command"] }
                                 } },
                                 "as": "t", "in": "$$t.count"
                             } } },
@@ -216,7 +216,7 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
                                 "input": { "$filter": {
                                     "input": "$all_transitions", "as": "t",
                                     "cond": { "$and": [
-                                        { "$eq": ["$$t.to_command", "$$cmd"] },
+                                        { "$eq": ["$$t.to_command", "$command"] },
                                         { "$eq": ["$$t.cwd", current_cwd] }
                                     ] }
                                 } },
@@ -478,5 +478,145 @@ impl MongoDbStore {
         }
 
         Ok((parse_results(docs), pipeline_clone))
+    }
+}
+
+/// Integration tests for the aggregation pipeline. Gated by the `TEST_MONGODB`
+/// env var (e.g., `TEST_MONGODB=mongodb://localhost:27017 cargo test ...`) —
+/// without it, these tests no-op so CI without MongoDB stays green.
+///
+/// These exist primarily to catch pipeline-construction bugs that the type
+/// checker can't see (e.g., a `$$cmd` reference to a variable that's out of
+/// scope, which previously broke every pipeline query at runtime).
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::storage::HistoryStore;
+    use crate::types::Command;
+    use chrono::Utc;
+    use mongodb::bson::doc;
+
+    async fn connect_and_clean() -> Option<MongoDbStore> {
+        let uri = std::env::var("TEST_MONGODB").ok()?;
+        let db_name = format!("command_rec_test_{}", uuid::Uuid::new_v4().simple());
+        let store = MongoDbStore::connect(&uri, &db_name, None)
+            .await
+            .expect("connect to TEST_MONGODB");
+        Some(store)
+    }
+
+    async fn drop_db(store: &MongoDbStore) {
+        let _ = store
+            .commands
+            .client()
+            .database(store.commands.namespace().db.as_str())
+            .drop()
+            .await;
+    }
+
+    fn make_cmd(text: &str, repo: &str, cwd: &str) -> Command {
+        Command {
+            command: text.to_string(),
+            cwd: cwd.to_string(),
+            repo: Some(repo.to_string()),
+            timestamp: Utc::now(),
+            exit_code: 0,
+            session_id: "sess-test".to_string(),
+        }
+    }
+
+    fn make_ctx(query: &str, previous_command: Option<&str>) -> PipelineContext {
+        PipelineContext {
+            query: query.to_string(),
+            current_repo: Some("/repo".to_string()),
+            current_cwd: "/repo".to_string(),
+            previous_command: previous_command.map(String::from),
+            now: Utc::now(),
+            weights: ScoringWeights::default(),
+            limit: 10,
+            candidate_pool_size: 50,
+        }
+    }
+
+    /// Smoke test: seed a few commands + one transition, then run the pipeline
+    /// across the typical query shapes. The goal is "does the aggregation
+    /// execute without an error from MongoDB" — would have caught the prior
+    /// `$$cmd` undefined-variable bug, which broke every pipeline query.
+    #[tokio::test]
+    async fn pipeline_search_runs_across_query_shapes() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => {
+                eprintln!("skipping: TEST_MONGODB not set");
+                return;
+            }
+        };
+
+        // Seed: two `cargo` commands and one `git status` → `git diff` transition.
+        store.save_command(&make_cmd("cargo build", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("cargo test",  "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("git diff",    "/repo", "/repo")).await.unwrap();
+        store.record_transition("/repo", "/repo", "git status", "git diff").await.unwrap();
+
+        // (query, previous_command) — covers text path, empty-query path,
+        // FTS miss, and the with/without `previous_command` branch in
+        // `total_transition_count`.
+        let cases: &[(&str, Option<&str>)] = &[
+            ("cargo",   Some("git status")),
+            ("cargo",   None),
+            ("",        Some("git status")),
+            ("zzzzzz",  None),  // FTS miss → empty result, not an error
+        ];
+
+        for (query, prev) in cases {
+            let ctx = make_ctx(query, *prev);
+            let results = store
+                .pipeline_search(&ctx)
+                .await
+                .unwrap_or_else(|e| panic!("pipeline_search failed for (q={query:?}, prev={prev:?}): {e}"));
+
+            // Every result must carry the score keys the demo UI expects.
+            for r in &results {
+                for key in ["repo_match", "cwd_match", "recency", "frequency", "fuzzy_match", "markov"] {
+                    assert!(
+                        r.breakdown.contains_key(key),
+                        "result for q={query:?} prev={prev:?} missing key {key}: {:?}",
+                        r.breakdown
+                    );
+                }
+            }
+        }
+
+        drop_db(&store).await;
+    }
+
+    /// Confirms the Markov blend actually rewards a transition target. Earlier
+    /// the pipeline could return zero for `markov` because `$$cmd` was undefined;
+    /// this asserts the value is positive when the candidate matches a known
+    /// transition target.
+    #[tokio::test]
+    async fn pipeline_search_scores_markov_transition_target() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => {
+                eprintln!("skipping: TEST_MONGODB not set");
+                return;
+            }
+        };
+
+        // git status was followed by git diff three times.
+        store.save_command(&make_cmd("git diff", "/repo", "/repo")).await.unwrap();
+        for _ in 0..3 {
+            store.record_transition("/repo", "/repo", "git status", "git diff").await.unwrap();
+        }
+
+        let ctx = make_ctx("git diff", Some("git status"));
+        let results = store.pipeline_search(&ctx).await.unwrap();
+
+        let diff = results.iter().find(|r| r.command == "git diff").expect("git diff in results");
+        let markov = diff.breakdown.get("markov").copied().unwrap_or(0.0);
+        assert!(markov > 0.0, "expected positive markov score for transition target, got {markov} (breakdown: {:?})", diff.breakdown);
+
+        drop_db(&store).await;
     }
 }
