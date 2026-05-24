@@ -19,11 +19,38 @@ use command_rec_shared::{
 struct AppState {
     store: Arc<dyn HistoryStore>,
     config: Config,
+    /// Live, mutable per-mode weights. Seeded from config at startup; rescore mutates these
+    /// so subsequent searches reflect UI slider state.
+    live_weights: Mutex<LiveWeights>,
     /// Cached candidates from the last search (for instant re-scoring).
     last_candidates: Mutex<Option<CachedSearch>>,
     /// Separate reference to MongoDB store for pipeline scoring (only set when backend is MongoDB).
     #[cfg(feature = "mongo-pipeline")]
     mongo_store: Option<Arc<MongoDbStore>>,
+}
+
+struct LiveWeights {
+    search_overlay: ScoringWeights,
+    ghost_text: ScoringWeights,
+    predict_next: ScoringWeights,
+}
+
+impl LiveWeights {
+    fn get(&self, mode: Mode) -> &ScoringWeights {
+        match mode {
+            Mode::SearchOverlay => &self.search_overlay,
+            Mode::GhostText => &self.ghost_text,
+            Mode::PredictNext => &self.predict_next,
+        }
+    }
+
+    fn get_mut(&mut self, mode: Mode) -> &mut ScoringWeights {
+        match mode {
+            Mode::SearchOverlay => &mut self.search_overlay,
+            Mode::GhostText => &mut self.ghost_text,
+            Mode::PredictNext => &mut self.predict_next,
+        }
+    }
 }
 
 struct CachedSearch {
@@ -61,12 +88,8 @@ enum Mode {
     PredictNext,
 }
 
-fn weights_for(config: &Config, mode: Mode) -> ScoringWeights {
-    match mode {
-        Mode::SearchOverlay => config.scoring.search_overlay.clone(),
-        Mode::GhostText => config.scoring.ghost_text.clone(),
-        Mode::PredictNext => config.scoring.predict_next.clone(),
-    }
+async fn live_weights_for(state: &AppState, mode: Mode) -> ScoringWeights {
+    state.live_weights.lock().await.get(mode).clone()
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +115,7 @@ struct SearchResponse {
     raw_candidates: Vec<RawCandidateInfo>,
     scored_results: Vec<ScoredResult>,
     weights_used: WeightsInfo,
+    config_default_weights: WeightsInfo,
     timing_ms: f64,
 }
 
@@ -189,7 +213,16 @@ fn detect_current_repo(cwd: &str) -> Option<String> {
 struct RescoreResponse {
     scored_results: Vec<ScoredResult>,
     weights_used: WeightsInfo,
+    config_default_weights: WeightsInfo,
     timing_ms: f64,
+}
+
+fn config_weights_for(config: &Config, mode: Mode) -> &ScoringWeights {
+    match mode {
+        Mode::SearchOverlay => &config.scoring.search_overlay,
+        Mode::GhostText => &config.scoring.ghost_text,
+        Mode::PredictNext => &config.scoring.predict_next,
+    }
 }
 
 fn score_and_format(
@@ -229,7 +262,7 @@ async fn handle_search(
     } else {
         params.q.clone()
     };
-    let mode_weights = weights_for(&state.config, params.mode);
+    let mode_weights = live_weights_for(&state, params.mode).await;
     let query = SearchQuery {
         query: effective_query.clone(),
         repo: repo.clone(),
@@ -308,6 +341,7 @@ async fn handle_search(
         raw_candidates,
         scored_results,
         weights_used: WeightsInfo::from(&weights),
+        config_default_weights: WeightsInfo::from(config_weights_for(&state.config, params.mode)),
         timing_ms: (elapsed * 100.0).round() / 100.0,
     }))
 }
@@ -321,31 +355,36 @@ async fn handle_rescore(
     let cached = state.last_candidates.lock().await;
     let cached = cached.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
 
-    let mut weights = weights_for(&state.config, params.mode);
-    if let Some(v) = params.repo_weight {
-        weights.repo_weight = v;
-    }
-    if let Some(v) = params.cwd_weight {
-        weights.cwd_weight = v;
-    }
-    if let Some(v) = params.frequency_weight {
-        weights.frequency_weight = v;
-    }
-    if let Some(v) = params.fuzzy_match_weight {
-        weights.fuzzy_match_weight = v;
-    }
-    if let Some(v) = params.markov_weight {
-        weights.markov_weight = v;
-    }
-    if let Some(v) = params.embedding_weight {
-        weights.embedding_weight = v;
-    }
-    if let Some(v) = params.recency_half_life_hours {
-        weights.recency_half_life_hours = v;
-    }
-    if let Some(v) = params.recency_floor {
-        weights.recency_floor = v;
-    }
+    // Persist any provided overrides into AppState so subsequent searches reflect them.
+    let weights = {
+        let mut lw = state.live_weights.lock().await;
+        let w = lw.get_mut(params.mode);
+        if let Some(v) = params.repo_weight {
+            w.repo_weight = v;
+        }
+        if let Some(v) = params.cwd_weight {
+            w.cwd_weight = v;
+        }
+        if let Some(v) = params.frequency_weight {
+            w.frequency_weight = v;
+        }
+        if let Some(v) = params.fuzzy_match_weight {
+            w.fuzzy_match_weight = v;
+        }
+        if let Some(v) = params.markov_weight {
+            w.markov_weight = v;
+        }
+        if let Some(v) = params.embedding_weight {
+            w.embedding_weight = v;
+        }
+        if let Some(v) = params.recency_half_life_hours {
+            w.recency_half_life_hours = v;
+        }
+        if let Some(v) = params.recency_floor {
+            w.recency_floor = v;
+        }
+        w.clone()
+    };
 
     let context = ScoringContext {
         current_repo: cached.current_repo.clone(),
@@ -364,6 +403,7 @@ async fn handle_rescore(
     Ok(Json(RescoreResponse {
         scored_results,
         weights_used: WeightsInfo::from(&weights),
+        config_default_weights: WeightsInfo::from(config_weights_for(&state.config, params.mode)),
         timing_ms: (elapsed * 100.0).round() / 100.0,
     }))
 }
@@ -419,7 +459,7 @@ async fn handle_pipeline_search(
     let mongo = state.mongo_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let start = Instant::now();
 
-    let weights = weights_for(&state.config, params.mode);
+    let weights = live_weights_for(&state, params.mode).await;
     let effective_query = if params.mode == Mode::PredictNext {
         String::new()
     } else {
@@ -530,9 +570,16 @@ pub fn run(config: Config, port: u16) {
             None
         };
 
+        let live_weights = LiveWeights {
+            search_overlay: config.scoring.search_overlay.clone(),
+            ghost_text: config.scoring.ghost_text.clone(),
+            predict_next: config.scoring.predict_next.clone(),
+        };
+
         let state = Arc::new(AppState {
             store,
             config,
+            live_weights: Mutex::new(live_weights),
             last_candidates: Mutex::new(None),
             #[cfg(feature = "mongo-pipeline")]
             mongo_store,

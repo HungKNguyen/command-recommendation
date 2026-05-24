@@ -220,34 +220,34 @@ debounce_ms = 100
 # own fully-independent profile — no inheritance between profiles.
 
 [scoring.search_overlay]
-repo_weight = 3.0                # Same git repo
-cwd_weight = 2.0                 # Same directory
+repo_weight = 1.0                # Same git repo
+cwd_weight = 1.0                 # Same directory
 frequency_weight = 1.0           # GROUP BY count from the DB
-fuzzy_match_weight = 1.5         # Query against command text
-markov_weight = 2.5              # Transition from previous_command
-embedding_weight = 2.0           # neural-embeddings feature only
+fuzzy_match_weight = 4.0         # Primary signal — user is typing a query
+markov_weight = 1.0              # Transition from previous_command
+embedding_weight = 3.0           # neural-embeddings feature; semantic recall
 recency_half_life_hours = 720.0  # 30 days — "what have I been doing"
 recency_floor = 0.1              # Stale commands keep ≥ 10% of relevance
 candidate_pool_size = 200
 
 [scoring.ghost_text]
-repo_weight = 3.0
+repo_weight = 2.0
 cwd_weight = 2.0
 frequency_weight = 1.0
-fuzzy_match_weight = 2.0         # Higher — prefix match is the primary signal
+fuzzy_match_weight = 2.0         # Prefix match against the typed buffer
 markov_weight = 1.5              # Lower — less reliable without full query context
-embedding_weight = 2.0
+embedding_weight = 0.0           # Off — inline completion needs lexical matches
 recency_half_life_hours = 168.0  # 1 week — sharper, what you're doing now
 recency_floor = 0.1
 candidate_pool_size = 200
 
 [scoring.predict_next]
-repo_weight = 3.0
+repo_weight = 2.0
 cwd_weight = 2.0
 frequency_weight = 0.5
 fuzzy_match_weight = 0.0         # No text query, so irrelevant
 markov_weight = 4.0              # Primary signal: what usually follows the last command
-embedding_weight = 2.0
+embedding_weight = 0.0           # Off — semantic recall doesn't help here
 recency_half_life_hours = 336.0  # 2 weeks — adapts to workflow drift
 recency_floor = 0.1
 candidate_pool_size = 200

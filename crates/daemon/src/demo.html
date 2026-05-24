@@ -294,8 +294,8 @@ async function doSearch() {
       document.getElementById('cand-count').textContent = data.db_query.candidates_found;
       document.getElementById('res-count').textContent = data.scored_results.length;
 
-      // Set default weights from response
-      defaultWeights = data.weights_used;
+      // Reset button restores config defaults — not the live (slider-mutated) weights.
+      defaultWeights = data.config_default_weights || data.weights_used;
       WEIGHT_DEFS.forEach(w => {
         const slider = document.getElementById(`w-${w.key}`);
         if (!slider.dataset.touched) {

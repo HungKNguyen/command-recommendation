@@ -126,7 +126,7 @@ Now, the 7 signals:
 
 This is a binary signal — 1.0 if yes, 0.0 if no. The intuition is that `cargo build` from your current project is more relevant than `cargo build` from some other project you worked on last month.
 
-**Default weight:** 3.0 (the strongest signal)
+**Default weight:** 1.0 (search overlay) · 2.0 (ghost text) · 2.0 (predict next)
 
 ```rust
 // crates/shared/src/scoring.rs
@@ -155,7 +155,7 @@ If you're not in a git repo, or the candidate command wasn't run in a repo, the 
 
 Also binary — 1.0 or 0.0. This is more specific than repo match. You might have a monorepo with `frontend/` and `backend/` directories — CWD match helps distinguish `npm start` (run in frontend/) from `python manage.py runserver` (run in backend/).
 
-**Default weight:** 2.0
+**Default weight:** 1.0 (search overlay) · 2.0 (ghost text) · 2.0 (predict next)
 
 ```rust
 let cwd_score = if candidate.command.cwd == context.current_cwd {
@@ -183,7 +183,7 @@ With the default half-life of 24 hours:
 - 48 hours ago: ~0.25
 - 1 week ago: ~0.006
 
-**Default weight:** 1.5
+**Default half-life (hours):** 720 (search overlay, 30 days) · 168 (ghost text, 1 week) · 336 (predict next, 2 weeks). Recency is not a weighted signal — it multiplies the summed relevance.
 
 ```rust
 let hours_ago = (context.now - candidate.command.timestamp).num_seconds() as f64 / 3600.0;
@@ -206,7 +206,7 @@ The math: `score = this_command_count / max_count_across_all_candidates`
 
 So the most frequent candidate always gets 1.0, and everything else is proportional.
 
-**Default weight:** 1.0
+**Default weight:** 1.0 (search overlay) · 1.0 (ghost text) · 0.5 (predict next)
 
 ```rust
 // First, find the max frequency across all candidates (done once before the loop)
@@ -234,7 +234,7 @@ This catches what the database text search might rank poorly. It has two tiers:
 
 2. **Word-level prefix overlap** — if no substring match, it checks word-by-word. "car bui" would match "cargo build" because "car" is a prefix of "cargo" and "bui" is a prefix of "build".
 
-**Default weight:** 1.5
+**Default weight:** 4.0 (search overlay) · 2.0 (ghost text) · 0.0 (predict next — no typed query)
 
 ```rust
 fn fuzzy_match_score(query: &str, command: &str) -> f64 {
@@ -325,7 +325,7 @@ Each prior excludes the data of the level it anchors, keeping likelihood and pri
 | Known repo, known cwd          | C/R   | R/G    | All three levels                           |
 | No data anywhere (G=0)         | —     | —      | Score 0                                    |
 
-**Default weight:** 2.5 (second strongest signal)
+**Default weight:** 1.0 (search overlay) · 1.5 (ghost text) · 4.0 (predict next — primary signal)
 
 ```rust
 // crates/shared/src/scoring/mod.rs — score_single()
@@ -361,7 +361,7 @@ Why this matters: text search can't find `docker compose up` when you type "star
 
 The embedding is computed at **storage time** (when a command is captured) and at **query time** (when you search). The sqlite-vec virtual table (`vec_commands`) does approximate nearest-neighbor lookup using cosine distance to find the most similar stored commands.
 
-**Default weight:** 2.0
+**Default weight:** 3.0 (search overlay) · 0.0 (ghost text) · 0.0 (predict next). Ghost text and predict-next disable embeddings by default — they need lexical or sequence matches, not semantic recall.
 
 ```rust
 let embedding_score = candidate
@@ -437,7 +437,7 @@ All three modes now run through the same `score_candidates` engine, so every sco
 | **Scoring**                             |                                |                                          |                  |
 | Recency, Frequency, Repo, CWD, Fuzzy    | ✓                              | ✓                                        | ✓                |
 | Markov (3-level Bayesian blend¹)        | ✓                              | ✓                                        | ✓                |
-| **Default weight profile (key fields)** | markov 1.5, fuzzy 2.0, rec 2.0 | markov 4.0, fuzzy 0.0, rec 0.5, freq 0.5 | markov 2.5, fuzzy 1.5, rec 1.5 |
+| **Default weight profile (key fields)** | repo 2, cwd 2, fuzzy 2, markov 1.5, embed 0 | repo 2, cwd 2, fuzzy 0, markov 4, freq 0.5, embed 0 | repo 1, cwd 1, fuzzy 4, markov 1, embed 3 |
 
 ¹ The 3-level Bayesian shrinkage (CWD → repo → global) is shared by all three modes: the scoring engine receives the same `markov_transitions` + `global_markov_transitions` slices regardless of mode, and `markov_blend_score` computes the identical formula. Only the `markov_weight` (and the other weights in each profile) differ between modes.
 

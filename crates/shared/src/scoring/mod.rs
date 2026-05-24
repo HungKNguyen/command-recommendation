@@ -526,8 +526,9 @@ mod tests {
             .score_breakdown["markov"];
         assert!(test_markov > run_markov);
         // Verify the actual weighted values
-        assert!((test_markov - 0.8 * 2.5).abs() < 0.001);
-        assert!((run_markov - 0.2 * 2.5).abs() < 0.001);
+        let w = ScoringWeights::default().markov_weight;
+        assert!((test_markov - 0.8 * w).abs() < 0.001);
+        assert!((run_markov - 0.2 * w).abs() < 0.001);
     }
 
     #[test]

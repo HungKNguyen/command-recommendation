@@ -41,59 +41,84 @@ pub enum BackendChoice {
 /// relevant commands don't fall to zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoringWeights {
-    #[serde(default = "default_repo_weight")]
     pub repo_weight: f64,
-    #[serde(default = "default_cwd_weight")]
     pub cwd_weight: f64,
-    #[serde(default = "default_frequency_weight")]
     pub frequency_weight: f64,
-    #[serde(default = "default_fuzzy_match_weight")]
     pub fuzzy_match_weight: f64,
-    #[serde(default = "default_markov_weight")]
     pub markov_weight: f64,
-    #[serde(default = "default_embedding_weight")]
     pub embedding_weight: f64,
     /// Half-life of the recency multiplier in hours. 0 disables decay.
-    #[serde(default = "default_recency_half_life_hours")]
     pub recency_half_life_hours: f64,
     /// Floor for the recency multiplier in [0.0, 1.0]. Ancient commands keep
     /// at least `floor * relevance` of their score.
-    #[serde(default = "default_recency_floor")]
     pub recency_floor: f64,
     /// Number of candidates to fetch from the database before scoring.
     /// A larger pool gives the scoring engine more to work with but costs
     /// more retrieval time. Applied regardless of the requested result limit.
-    #[serde(default = "default_candidate_pool_size")]
     pub candidate_pool_size: usize,
 }
 
 impl Default for ScoringWeights {
+    /// Convenience baseline for tests/benches. Returns the `search_overlay`
+    /// per-mode default — there is no separate "generic" set of weights.
     fn default() -> Self {
-        Self {
-            repo_weight: default_repo_weight(),
-            cwd_weight: default_cwd_weight(),
-            frequency_weight: default_frequency_weight(),
-            fuzzy_match_weight: default_fuzzy_match_weight(),
-            markov_weight: default_markov_weight(),
-            embedding_weight: default_embedding_weight(),
-            recency_half_life_hours: default_recency_half_life_hours(),
-            recency_floor: default_recency_floor(),
-            candidate_pool_size: default_candidate_pool_size(),
-        }
+        default_search_overlay_weights()
     }
+}
+
+/// Partial override for a mode's `ScoringWeights`. Any field omitted in the
+/// TOML subtable keeps the per-mode default — never a generic fallback.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialScoringWeights {
+    repo_weight: Option<f64>,
+    cwd_weight: Option<f64>,
+    frequency_weight: Option<f64>,
+    fuzzy_match_weight: Option<f64>,
+    markov_weight: Option<f64>,
+    embedding_weight: Option<f64>,
+    recency_half_life_hours: Option<f64>,
+    recency_floor: Option<f64>,
+    candidate_pool_size: Option<usize>,
+}
+
+impl PartialScoringWeights {
+    fn merge_into(self, mut base: ScoringWeights) -> ScoringWeights {
+        if let Some(v) = self.repo_weight { base.repo_weight = v; }
+        if let Some(v) = self.cwd_weight { base.cwd_weight = v; }
+        if let Some(v) = self.frequency_weight { base.frequency_weight = v; }
+        if let Some(v) = self.fuzzy_match_weight { base.fuzzy_match_weight = v; }
+        if let Some(v) = self.markov_weight { base.markov_weight = v; }
+        if let Some(v) = self.embedding_weight { base.embedding_weight = v; }
+        if let Some(v) = self.recency_half_life_hours { base.recency_half_life_hours = v; }
+        if let Some(v) = self.recency_floor { base.recency_floor = v; }
+        if let Some(v) = self.candidate_pool_size { base.candidate_pool_size = v; }
+        base
+    }
+}
+
+fn de_search_overlay<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ScoringWeights, D::Error> {
+    Ok(PartialScoringWeights::deserialize(de)?.merge_into(default_search_overlay_weights()))
+}
+fn de_ghost_text<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ScoringWeights, D::Error> {
+    Ok(PartialScoringWeights::deserialize(de)?.merge_into(default_ghost_text_weights()))
+}
+fn de_predict_next<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ScoringWeights, D::Error> {
+    Ok(PartialScoringWeights::deserialize(de)?.merge_into(default_predict_next_weights()))
 }
 
 /// `[scoring]` config section: three independent weight profiles, one per
 /// interaction mode. Each profile is a fully-specified `ScoringWeights`; there
-/// is no inheritance between profiles. If a subtable is omitted entirely, its
-/// per-mode default applies.
+/// is no inheritance between profiles. If a subtable is omitted entirely (or a
+/// field within it is omitted), the per-mode default applies — there is no
+/// generic per-field fallback.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoringConfig {
-    #[serde(default = "default_search_overlay_weights")]
+    #[serde(default = "default_search_overlay_weights", deserialize_with = "de_search_overlay")]
     pub search_overlay: ScoringWeights,
-    #[serde(default = "default_ghost_text_weights")]
+    #[serde(default = "default_ghost_text_weights", deserialize_with = "de_ghost_text")]
     pub ghost_text: ScoringWeights,
-    #[serde(default = "default_predict_next_weights")]
+    #[serde(default = "default_predict_next_weights", deserialize_with = "de_predict_next")]
     pub predict_next: ScoringWeights,
 }
 
@@ -118,27 +143,43 @@ impl ScoringConfig {
 
 fn default_search_overlay_weights() -> ScoringWeights {
     ScoringWeights {
+        repo_weight: 1.0,
+        cwd_weight: 1.0,
+        frequency_weight: 1.0,
+        fuzzy_match_weight: 4.0,
+        markov_weight: 1.0,
+        embedding_weight: 3.0,
         recency_half_life_hours: 720.0,  // 30 days — "what have I been doing"
-        ..ScoringWeights::default()
+        recency_floor: default_recency_floor(),
+        candidate_pool_size: default_candidate_pool_size(),
     }
 }
 
 fn default_ghost_text_weights() -> ScoringWeights {
     ScoringWeights {
+        repo_weight: 2.0,
+        cwd_weight: 2.0,
+        frequency_weight: 1.0,
         fuzzy_match_weight: 2.0,
         markov_weight: 1.5,
+        embedding_weight: 0.0,
         recency_half_life_hours: 168.0,  // 1 week — sharper, what you're doing now
-        ..ScoringWeights::default()
+        recency_floor: default_recency_floor(),
+        candidate_pool_size: default_candidate_pool_size(),
     }
 }
 
 fn default_predict_next_weights() -> ScoringWeights {
     ScoringWeights {
+        repo_weight: 2.0,
+        cwd_weight: 2.0,
         frequency_weight: 0.5,
         fuzzy_match_weight: 0.0,
         markov_weight: 4.0,
+        embedding_weight: 0.0,
         recency_half_life_hours: 336.0,  // 2 weeks — adapts to workflow drift
-        ..ScoringWeights::default()
+        recency_floor: default_recency_floor(),
+        candidate_pool_size: default_candidate_pool_size(),
     }
 }
 
@@ -256,13 +297,6 @@ fn default_debounce_ms() -> u64 {
     100
 }
 
-fn default_repo_weight() -> f64 { 3.0 }
-fn default_cwd_weight() -> f64 { 2.0 }
-fn default_frequency_weight() -> f64 { 1.0 }
-fn default_fuzzy_match_weight() -> f64 { 1.5 }
-fn default_markov_weight() -> f64 { 2.5 }
-fn default_embedding_weight() -> f64 { 2.0 }
-fn default_recency_half_life_hours() -> f64 { 720.0 }
 fn default_recency_floor() -> f64 { 0.1 }
 fn default_candidate_pool_size() -> usize { 200 }
 
@@ -341,16 +375,14 @@ mod tests {
     }
 
     #[test]
-    fn test_default_scoring_weights() {
+    fn test_default_scoring_weights_matches_search_overlay() {
+        // ScoringWeights::default() is a convenience alias for the
+        // search_overlay per-mode default — there is no generic baseline.
         let w = ScoringWeights::default();
-        assert!((w.repo_weight - 3.0).abs() < f64::EPSILON);
-        assert!((w.cwd_weight - 2.0).abs() < f64::EPSILON);
-        assert!((w.frequency_weight - 1.0).abs() < f64::EPSILON);
-        assert!((w.fuzzy_match_weight - 1.5).abs() < f64::EPSILON);
-        assert!((w.markov_weight - 2.5).abs() < f64::EPSILON);
-        assert!((w.embedding_weight - 2.0).abs() < f64::EPSILON);
-        assert!((w.recency_half_life_hours - 720.0).abs() < f64::EPSILON);
-        assert!((w.recency_floor - 0.1).abs() < f64::EPSILON);
+        let so = ScoringConfig::default().search_overlay;
+        assert!((w.repo_weight - so.repo_weight).abs() < f64::EPSILON);
+        assert!((w.markov_weight - so.markov_weight).abs() < f64::EPSILON);
+        assert!((w.embedding_weight - so.embedding_weight).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -436,8 +468,8 @@ fuzzy_match_weight = 10.0
         assert!((so.repo_weight - 5.0).abs() < f64::EPSILON);
         assert!((so.embedding_weight - 0.0).abs() < f64::EPSILON);
         assert!((so.fuzzy_match_weight - 10.0).abs() < f64::EPSILON);
-        // Unset fields fall back to per-field defaults.
-        assert!((so.cwd_weight - 2.0).abs() < f64::EPSILON);
+        // Unset fields fall back to the search_overlay per-mode default (1.0).
+        assert!((so.cwd_weight - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -529,16 +561,17 @@ fuzzy_match_weight = 9.0
 
         let config = Config::load_from(f.path()).unwrap();
 
-        // ghost_text reflects the values we set; missing fields fall back to per-field defaults
+        // ghost_text reflects the values we set; missing fields fall back to
+        // the ghost_text per-mode default (repo=2.0), not a generic baseline.
         let ghost = config.scoring.ghost_text_weights();
         assert!((ghost.markov_weight - 0.5).abs() < f64::EPSILON);
         assert!((ghost.fuzzy_match_weight - 9.0).abs() < f64::EPSILON);
-        assert!((ghost.repo_weight - 3.0).abs() < f64::EPSILON);
+        assert!((ghost.repo_weight - 2.0).abs() < f64::EPSILON);
 
         // search_overlay and predict_next are untouched — they use their per-mode defaults.
         let so = config.scoring.search_overlay_weights();
-        assert!((so.markov_weight - 2.5).abs() < f64::EPSILON);
-        assert!((so.fuzzy_match_weight - 1.5).abs() < f64::EPSILON);
+        assert!((so.markov_weight - 1.0).abs() < f64::EPSILON);
+        assert!((so.fuzzy_match_weight - 4.0).abs() < f64::EPSILON);
 
         let pn = config.scoring.predict_next_weights();
         assert!((pn.markov_weight - 4.0).abs() < f64::EPSILON);
@@ -552,7 +585,7 @@ fuzzy_match_weight = 9.0
         let so = config.scoring.search_overlay_weights();
         let ghost = config.scoring.ghost_text_weights();
         let pn = config.scoring.predict_next_weights();
-        assert!((so.markov_weight - 2.5).abs() < f64::EPSILON);
+        assert!((so.markov_weight - 1.0).abs() < f64::EPSILON);
         assert!((so.recency_half_life_hours - 720.0).abs() < f64::EPSILON);
         assert!((ghost.markov_weight - 1.5).abs() < f64::EPSILON);
         assert!((ghost.recency_half_life_hours - 168.0).abs() < f64::EPSILON);
