@@ -25,14 +25,26 @@ pub enum BackendChoice {
 }
 
 /// Configurable scoring weights for the recommendation engine.
+/// Scoring weights for one interaction mode.
+///
+/// Recency is NOT a weighted signal — it is a global multiplier on the sum of
+/// the other six signals:
+///
+/// ```text
+/// relevance = repo*w_repo + cwd*w_cwd + freq*w_freq + fuzzy*w_fuzzy
+///           + markov*w_markov + emb*w_emb
+/// total     = relevance * max(recency_floor, exp(-Δt * ln2 / half_life))
+/// ```
+///
+/// `recency_half_life_hours = 0` disables decay (multiplier is always 1.0).
+/// `recency_floor` is the minimum multiplier so deep-history-but-strongly-
+/// relevant commands don't fall to zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoringWeights {
     #[serde(default = "default_repo_weight")]
     pub repo_weight: f64,
     #[serde(default = "default_cwd_weight")]
     pub cwd_weight: f64,
-    #[serde(default = "default_recency_weight")]
-    pub recency_weight: f64,
     #[serde(default = "default_frequency_weight")]
     pub frequency_weight: f64,
     #[serde(default = "default_fuzzy_match_weight")]
@@ -41,8 +53,13 @@ pub struct ScoringWeights {
     pub markov_weight: f64,
     #[serde(default = "default_embedding_weight")]
     pub embedding_weight: f64,
+    /// Half-life of the recency multiplier in hours. 0 disables decay.
     #[serde(default = "default_recency_half_life_hours")]
     pub recency_half_life_hours: f64,
+    /// Floor for the recency multiplier in [0.0, 1.0]. Ancient commands keep
+    /// at least `floor * relevance` of their score.
+    #[serde(default = "default_recency_floor")]
+    pub recency_floor: f64,
     /// Number of candidates to fetch from the database before scoring.
     /// A larger pool gives the scoring engine more to work with but costs
     /// more retrieval time. Applied regardless of the requested result limit.
@@ -55,12 +72,12 @@ impl Default for ScoringWeights {
         Self {
             repo_weight: default_repo_weight(),
             cwd_weight: default_cwd_weight(),
-            recency_weight: default_recency_weight(),
             frequency_weight: default_frequency_weight(),
             fuzzy_match_weight: default_fuzzy_match_weight(),
             markov_weight: default_markov_weight(),
             embedding_weight: default_embedding_weight(),
             recency_half_life_hours: default_recency_half_life_hours(),
+            recency_floor: default_recency_floor(),
             candidate_pool_size: default_candidate_pool_size(),
         }
     }
@@ -100,24 +117,27 @@ impl ScoringConfig {
 }
 
 fn default_search_overlay_weights() -> ScoringWeights {
-    ScoringWeights::default()
+    ScoringWeights {
+        recency_half_life_hours: 720.0,  // 30 days — "what have I been doing"
+        ..ScoringWeights::default()
+    }
 }
 
 fn default_ghost_text_weights() -> ScoringWeights {
     ScoringWeights {
-        recency_weight: 2.0,
         fuzzy_match_weight: 2.0,
         markov_weight: 1.5,
+        recency_half_life_hours: 168.0,  // 1 week — sharper, what you're doing now
         ..ScoringWeights::default()
     }
 }
 
 fn default_predict_next_weights() -> ScoringWeights {
     ScoringWeights {
-        recency_weight: 0.5,
         frequency_weight: 0.5,
         fuzzy_match_weight: 0.0,
         markov_weight: 4.0,
+        recency_half_life_hours: 336.0,  // 2 weeks — adapts to workflow drift
         ..ScoringWeights::default()
     }
 }
@@ -134,6 +154,11 @@ pub struct RetentionConfig {
     /// How often (in hours) the daemon checks for pruning. 0 = disabled.
     #[serde(default = "default_prune_interval_hours")]
     pub prune_interval_hours: u64,
+    /// Maximum number of unique Markov transitions retained. When exceeded, the
+    /// weakest edges (by `count * exp(-Δt / search_overlay.recency_half_life_hours)`)
+    /// are evicted on the next prune tick. 0 = unlimited.
+    #[serde(default = "default_max_transitions")]
+    pub max_transitions: u64,
 }
 
 impl Default for RetentionConfig {
@@ -142,6 +167,7 @@ impl Default for RetentionConfig {
             max_commands: default_max_commands(),
             max_age_days: default_max_age_days(),
             prune_interval_hours: default_prune_interval_hours(),
+            max_transitions: default_max_transitions(),
         }
     }
 }
@@ -232,17 +258,18 @@ fn default_debounce_ms() -> u64 {
 
 fn default_repo_weight() -> f64 { 3.0 }
 fn default_cwd_weight() -> f64 { 2.0 }
-fn default_recency_weight() -> f64 { 1.5 }
 fn default_frequency_weight() -> f64 { 1.0 }
 fn default_fuzzy_match_weight() -> f64 { 1.5 }
 fn default_markov_weight() -> f64 { 2.5 }
 fn default_embedding_weight() -> f64 { 2.0 }
-fn default_recency_half_life_hours() -> f64 { 24.0 }
+fn default_recency_half_life_hours() -> f64 { 720.0 }
+fn default_recency_floor() -> f64 { 0.1 }
 fn default_candidate_pool_size() -> usize { 200 }
 
 fn default_max_commands() -> u64 { 50_000 }
 fn default_max_age_days() -> u64 { 365 }
 fn default_prune_interval_hours() -> u64 { 24 }
+fn default_max_transitions() -> u64 { 50_000 }
 
 fn default_true() -> bool { true }
 
@@ -318,11 +345,12 @@ mod tests {
         let w = ScoringWeights::default();
         assert!((w.repo_weight - 3.0).abs() < f64::EPSILON);
         assert!((w.cwd_weight - 2.0).abs() < f64::EPSILON);
-        assert!((w.recency_weight - 1.5).abs() < f64::EPSILON);
         assert!((w.frequency_weight - 1.0).abs() < f64::EPSILON);
         assert!((w.fuzzy_match_weight - 1.5).abs() < f64::EPSILON);
         assert!((w.markov_weight - 2.5).abs() < f64::EPSILON);
         assert!((w.embedding_weight - 2.0).abs() < f64::EPSILON);
+        assert!((w.recency_half_life_hours - 720.0).abs() < f64::EPSILON);
+        assert!((w.recency_floor - 0.1).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -525,11 +553,12 @@ fuzzy_match_weight = 9.0
         let ghost = config.scoring.ghost_text_weights();
         let pn = config.scoring.predict_next_weights();
         assert!((so.markov_weight - 2.5).abs() < f64::EPSILON);
+        assert!((so.recency_half_life_hours - 720.0).abs() < f64::EPSILON);
         assert!((ghost.markov_weight - 1.5).abs() < f64::EPSILON);
-        assert!((ghost.recency_weight - 2.0).abs() < f64::EPSILON);
+        assert!((ghost.recency_half_life_hours - 168.0).abs() < f64::EPSILON);
         assert!((pn.markov_weight - 4.0).abs() < f64::EPSILON);
         assert!((pn.fuzzy_match_weight - 0.0).abs() < f64::EPSILON);
-        assert!((pn.recency_weight - 0.5).abs() < f64::EPSILON);
+        assert!((pn.recency_half_life_hours - 336.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -545,11 +574,12 @@ debounce_ms = 200
 [scoring.search_overlay]
 repo_weight = 1.0
 cwd_weight = 1.0
-recency_weight = 1.0
 frequency_weight = 1.0
 fuzzy_match_weight = 1.0
 markov_weight = 1.0
 embedding_weight = 1.0
+recency_half_life_hours = 720.0
+recency_floor = 0.1
 
 [retention]
 max_commands = 10000

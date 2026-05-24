@@ -3,6 +3,7 @@ pub mod sqlite;
 
 use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use thiserror::Error;
 
@@ -34,6 +35,9 @@ pub struct Transition {
     pub cwd: String,
     /// Number of times this transition has been observed.
     pub count: u64,
+    /// Timestamp of the most recent observation. Used by retention pruning to
+    /// rank cold transitions; the scoring engine does NOT read this field.
+    pub last_seen: DateTime<Utc>,
 }
 
 /// Trait defining the storage interface for command history backends.
@@ -120,6 +124,20 @@ pub trait HistoryStore: Send + Sync {
     /// - `max_age_days`: delete commands older than this (0 = unlimited)
     /// Returns the number of deleted records.
     async fn prune_commands(&self, max_commands: u64, max_age_days: u64) -> Result<u64, StorageError>;
+
+    /// Cap the unique transitions pool. When the row count exceeds
+    /// `max_transitions`, evict the weakest by
+    /// `count * max(floor, exp(-Δt * ln2 / half_life_hours))`
+    /// where `Δt` is `now - last_seen` in hours — same formula scoring uses,
+    /// so a high-count ancient edge is treated like a high-relevance stale
+    /// candidate (kept around at the floor). `max_transitions = 0` is a no-op.
+    /// Returns the number of deleted transition rows.
+    async fn prune_transitions(
+        &self,
+        max_transitions: u64,
+        half_life_hours: f64,
+        floor: f64,
+    ) -> Result<u64, StorageError>;
 
     /// Search with debug info — returns candidates plus metadata about the
     /// query that was sent to the database. Used by the demo/debug UI.

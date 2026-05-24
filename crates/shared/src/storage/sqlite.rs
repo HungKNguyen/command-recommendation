@@ -129,8 +129,10 @@ impl SqliteStore {
                 from_command TEXT NOT NULL,
                 to_command TEXT NOT NULL,
                 count INTEGER NOT NULL DEFAULT 1,
+                last_seen TEXT NOT NULL DEFAULT '',
                 UNIQUE(repo, cwd, from_command, to_command)
             );
+            CREATE INDEX IF NOT EXISTS idx_transitions_last_seen ON transitions(last_seen);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS commands_fts USING fts5(
                 command,
@@ -153,6 +155,35 @@ impl SqliteStore {
             ",
         )
         .map_err(|e| StorageError::Database(format!("migration failed: {e}")))?;
+
+        // Idempotent ALTER for pre-existing databases that lack `last_seen`.
+        // SQLite has no ADD COLUMN IF NOT EXISTS, so we probe via PRAGMA.
+        let has_last_seen: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(transitions)")
+                .map_err(|e| StorageError::Database(format!("table_info: {e}")))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| StorageError::Database(format!("table_info query: {e}")))?
+                .filter_map(|r| r.ok())
+                .collect::<Vec<_>>();
+            names.iter().any(|n| n == "last_seen")
+        };
+        if !has_last_seen {
+            conn.execute_batch(
+                "ALTER TABLE transitions ADD COLUMN last_seen TEXT NOT NULL DEFAULT '';
+                 CREATE INDEX IF NOT EXISTS idx_transitions_last_seen ON transitions(last_seen);",
+            )
+            .map_err(|e| StorageError::Database(format!("transitions ALTER: {e}")))?;
+        }
+        // Backfill empty `last_seen` values with NOW. Idempotent: subsequent
+        // runs match nothing because rows fill in on first upsert too.
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE transitions SET last_seen = ?1 WHERE last_seen = ''",
+            params![now],
+        )
+        .map_err(|e| StorageError::Database(format!("transitions backfill: {e}")))?;
 
         // Create sqlite-vec virtual table for vector search
         #[cfg(feature = "neural-embeddings")]
@@ -759,12 +790,13 @@ impl HistoryStore for SqliteStore {
             let conn = conn.lock().map_err(|e| {
                 StorageError::Database(format!("lock poisoned: {e}"))
             })?;
+            let now = chrono::Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO transitions (repo, cwd, from_command, to_command, count)
-                 VALUES (?1, ?2, ?3, ?4, 1)
+                "INSERT INTO transitions (repo, cwd, from_command, to_command, count, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
                  ON CONFLICT(repo, cwd, from_command, to_command)
-                 DO UPDATE SET count = count + 1",
-                params![repo, cwd, from_command, to_command],
+                 DO UPDATE SET count = count + 1, last_seen = excluded.last_seen",
+                params![repo, cwd, from_command, to_command, now],
             )
             .map_err(map_db_err)?;
             Ok(())
@@ -794,12 +826,13 @@ impl HistoryStore for SqliteStore {
             let conn = conn.lock().map_err(|e| {
                 StorageError::Database(format!("lock poisoned: {e}"))
             })?;
+            let now = chrono::Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO transitions (repo, cwd, from_command, to_command, count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO transitions (repo, cwd, from_command, to_command, count, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(repo, cwd, from_command, to_command)
-                 DO UPDATE SET count = count + ?5",
-                params![repo, cwd, from_command, to_command, count as i64],
+                 DO UPDATE SET count = count + ?5, last_seen = excluded.last_seen",
+                params![repo, cwd, from_command, to_command, count as i64, now],
             )
             .map_err(map_db_err)?;
             Ok(())
@@ -859,7 +892,7 @@ impl HistoryStore for SqliteStore {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT from_command, to_command, cwd, count
+                    "SELECT from_command, to_command, cwd, count, last_seen
                      FROM transitions
                      WHERE repo = ?1 AND from_command = ?2
                      ORDER BY count DESC",
@@ -868,18 +901,26 @@ impl HistoryStore for SqliteStore {
 
             let rows = stmt
                 .query_map(params![repo, from_command], |row| {
-                    Ok(Transition {
-                        from_command: row.get(0)?,
-                        to_command: row.get(1)?,
-                        cwd: row.get(2)?,
-                        count: row.get(3)?,
-                    })
+                    let last_seen_str: String = row.get(4)?;
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?, row.get::<_, u64>(3)?, last_seen_str))
                 })
                 .map_err(map_db_err)?;
 
             let mut transitions = Vec::new();
             for row in rows {
-                transitions.push(row.map_err(map_db_err)?);
+                let (from_command, to_command, cwd, count, last_seen_str) =
+                    row.map_err(map_db_err)?;
+                let last_seen: DateTime<Utc> = last_seen_str
+                    .parse()
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                transitions.push(Transition {
+                    from_command,
+                    to_command,
+                    cwd,
+                    count,
+                    last_seen,
+                });
             }
             Ok(transitions)
         })
@@ -901,7 +942,7 @@ impl HistoryStore for SqliteStore {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT from_command, to_command, cwd, count
+                    "SELECT from_command, to_command, cwd, count, last_seen
                      FROM transitions
                      WHERE from_command = ?1
                      ORDER BY count DESC",
@@ -910,18 +951,26 @@ impl HistoryStore for SqliteStore {
 
             let rows = stmt
                 .query_map(params![from_command], |row| {
-                    Ok(Transition {
-                        from_command: row.get(0)?,
-                        to_command: row.get(1)?,
-                        cwd: row.get(2)?,
-                        count: row.get(3)?,
-                    })
+                    let last_seen_str: String = row.get(4)?;
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?, row.get::<_, u64>(3)?, last_seen_str))
                 })
                 .map_err(map_db_err)?;
 
             let mut transitions = Vec::new();
             for row in rows {
-                transitions.push(row.map_err(map_db_err)?);
+                let (from_command, to_command, cwd, count, last_seen_str) =
+                    row.map_err(map_db_err)?;
+                let last_seen: DateTime<Utc> = last_seen_str
+                    .parse()
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                transitions.push(Transition {
+                    from_command,
+                    to_command,
+                    cwd,
+                    count,
+                    last_seen,
+                });
             }
             Ok(transitions)
         })
@@ -1050,6 +1099,76 @@ impl HistoryStore for SqliteStore {
             }
 
             Ok(total_deleted)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn prune_transitions(
+        &self,
+        max_transitions: u64,
+        half_life_hours: f64,
+        floor: f64,
+    ) -> Result<u64, StorageError> {
+        if max_transitions == 0 {
+            return Ok(0);
+        }
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            let total: u64 = conn
+                .query_row("SELECT COUNT(*) FROM transitions", [], |row| row.get(0))
+                .map_err(map_db_err)?;
+            if total <= max_transitions {
+                return Ok(0);
+            }
+            let to_drop = (total - max_transitions) as usize;
+            let mut stmt = conn
+                .prepare("SELECT id, count, last_seen FROM transitions")
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(map_db_err)?;
+
+            let now = chrono::Utc::now();
+            // Match the scoring multiplier exactly: factor = max(floor, exp(-Δt·ln2/H)),
+            // so a high-count ancient transition is rescued at the floor.
+            let half_life = half_life_hours.max(0.01);
+            let floor = floor.clamp(0.0, 1.0);
+            let ln2 = std::f64::consts::LN_2;
+            let mut weighted: Vec<(i64, f64)> = Vec::with_capacity(total as usize);
+            for row in rows {
+                let (id, count, last_seen_str) = row.map_err(map_db_err)?;
+                let last_seen: DateTime<Utc> = last_seen_str
+                    .parse()
+                    .unwrap_or(now);
+                let dt_hours = ((now - last_seen).num_seconds() as f64 / 3600.0).max(0.0);
+                let factor = ((-(dt_hours) * ln2 / half_life).exp()).max(floor);
+                let w = (count as f64) * factor;
+                weighted.push((id, w));
+            }
+            // Lowest weight first.
+            weighted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            weighted.truncate(to_drop);
+
+            let mut deleted = 0u64;
+            for batch in weighted.chunks(500) {
+                let placeholders = (1..=batch.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+                let sql = format!("DELETE FROM transitions WHERE id IN ({placeholders})");
+                let params_vec: Vec<&dyn rusqlite::ToSql> =
+                    batch.iter().map(|(id, _)| id as &dyn rusqlite::ToSql).collect();
+                let n = conn.execute(&sql, params_vec.as_slice()).map_err(map_db_err)?;
+                deleted += n as u64;
+            }
+            Ok(deleted)
         })
         .await
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
@@ -1820,6 +1939,94 @@ mod tests {
         assert_eq!(outcome.commands_removed, 0);
         assert_eq!(outcome.transitions_removed, 0);
         assert_eq!(store.count_commands().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_record_transition_refreshes_last_seen() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .record_transition("/p", "/p", "cargo build", "cargo test")
+            .await
+            .unwrap();
+        let first = store.get_transitions("/p", "cargo build").await.unwrap();
+        assert_eq!(first.len(), 1);
+        let t0 = first[0].last_seen;
+
+        // Wait a moment, then upsert again.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .record_transition("/p", "/p", "cargo build", "cargo test")
+            .await
+            .unwrap();
+        let second = store.get_transitions("/p", "cargo build").await.unwrap();
+        assert!(second[0].last_seen > t0, "last_seen should advance on upsert");
+        assert_eq!(second[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_prune_transitions_noop_under_cap() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            store
+                .record_transition("/p", "/p", "from", &format!("to-{i}"))
+                .await
+                .unwrap();
+        }
+        let n = store.prune_transitions(100, 24.0, 0.0).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn test_prune_transitions_caps_by_decayed_weight() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // Seed: 4 "fresh, high count" (survivors) + 6 "stale, low count" (victims).
+        // We construct staleness by writing rows directly with past timestamps.
+        let conn = store.conn.clone();
+        {
+            let conn = conn.lock().unwrap();
+            let now = chrono::Utc::now();
+            // 4 fresh edges with count=10
+            for i in 0..4 {
+                conn.execute(
+                    "INSERT INTO transitions (repo, cwd, from_command, to_command, count, last_seen)
+                     VALUES ('/p', '/p', 'from', ?1, 10, ?2)",
+                    params![format!("fresh-{i}"), now.to_rfc3339()],
+                ).unwrap();
+            }
+            // 6 stale edges, 30 days old, count=1
+            let old = (now - chrono::Duration::days(30)).to_rfc3339();
+            for i in 0..6 {
+                conn.execute(
+                    "INSERT INTO transitions (repo, cwd, from_command, to_command, count, last_seen)
+                     VALUES ('/p', '/p', 'from', ?1, 1, ?2)",
+                    params![format!("stale-{i}"), old],
+                ).unwrap();
+            }
+        }
+        // With half_life = 24 hours, the 30-day-old rows have weight ≈ 1 * 2^-30 → tiny.
+        // The fresh rows have weight ≈ 10. Cap at 4 → drop all 6 stale ones.
+        let deleted = store.prune_transitions(4, 24.0, 0.0).await.unwrap();
+        assert_eq!(deleted, 6);
+
+        let survivors = store.get_transitions("/p", "from").await.unwrap();
+        assert_eq!(survivors.len(), 4);
+        assert!(survivors.iter().all(|t| t.to_command.starts_with("fresh-")));
+    }
+
+    #[tokio::test]
+    async fn test_migration_idempotent_with_last_seen() {
+        // Open twice — the backfill UPDATE should run cleanly both times.
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("hist.db");
+        let s1 = SqliteStore::open(&p, None).unwrap();
+        s1.record_transition("/p", "/p", "a", "b").await.unwrap();
+        let t1 = s1.get_transitions("/p", "a").await.unwrap()[0].last_seen;
+        drop(s1);
+
+        let s2 = SqliteStore::open(&p, None).unwrap();
+        let t2 = s2.get_transitions("/p", "a").await.unwrap()[0].last_seen;
+        // Backfill should NOT clobber already-set last_seen on re-open.
+        assert_eq!(t1, t2, "last_seen must survive a re-open");
     }
 
     #[tokio::test]

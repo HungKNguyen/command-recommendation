@@ -41,9 +41,12 @@ pub struct PipelineScoredResult {
 fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> Vec<Document> {
     let w = &ctx.weights;
     let now_ms = ctx.now.timestamp_millis();
-    let half_life = w.recency_half_life_hours.max(0.01);
+    // Use a large effective half-life when decay is disabled (half_life = 0) so
+    // the exponential is ~1.0; the $max with floor still clamps cleanly.
+    let half_life = if w.recency_half_life_hours <= 0.0 { 1e18 } else { w.recency_half_life_hours };
     let ln2 = std::f64::consts::LN_2;
     let decay_rate = ln2 / half_life;
+    let recency_floor = w.recency_floor.clamp(0.0, 1.0);
 
     let repo_val: Bson = ctx.current_repo.as_deref()
         .map(|r| Bson::String(r.to_string()))
@@ -80,18 +83,24 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
                 "else": 0.0
             }
         },
-        // recency: exp(-hours_ago * decay_rate)
-        "recency": {
-            "$exp": {
-                "$multiply": [
-                    -1.0,
-                    decay_rate,
-                    { "$divide": [
-                        { "$subtract": [now_ms, { "$toLong": "$timestamp" }] },
-                        3_600_000.0  // ms per hour
-                    ] }
-                ]
-            }
+        // recency_factor: max(floor, exp(-hours_ago * decay_rate)) — applied as
+        // a global multiplier on relevance, not as an additive signal.
+        "recency_factor": {
+            "$max": [
+                recency_floor,
+                {
+                    "$exp": {
+                        "$multiply": [
+                            -1.0,
+                            decay_rate,
+                            { "$divide": [
+                                { "$subtract": [now_ms, { "$toLong": "$timestamp" }] },
+                                3_600_000.0  // ms per hour
+                            ] }
+                        ]
+                    }
+                }
+            ]
         },
         // frequency (normalized)
         "frequency_norm": {
@@ -257,14 +266,13 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
         });
     }
 
-    // -- Weighted total score --
+    // -- Relevance + recency multiplier --
     stages.push(doc! {
         "$addFields": {
-            "total_score": {
+            "relevance": {
                 "$add": [
                     { "$multiply": ["$repo_match", w.repo_weight] },
                     { "$multiply": ["$cwd_match", w.cwd_weight] },
-                    { "$multiply": ["$recency", w.recency_weight] },
                     { "$multiply": ["$frequency_norm", w.frequency_weight] },
                     { "$multiply": ["$fuzzy_match", w.fuzzy_match_weight] },
                     { "$multiply": ["$markov", w.markov_weight] },
@@ -274,10 +282,14 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
                     ] },
                 ]
             },
+        }
+    });
+    stages.push(doc! {
+        "$addFields": {
+            "total_score": { "$multiply": ["$relevance", "$recency_factor"] },
             "breakdown": {
                 "repo_match": { "$multiply": ["$repo_match", w.repo_weight] },
                 "cwd_match": { "$multiply": ["$cwd_match", w.cwd_weight] },
-                "recency": { "$multiply": ["$recency", w.recency_weight] },
                 "frequency": { "$multiply": ["$frequency_norm", w.frequency_weight] },
                 "fuzzy_match": { "$multiply": ["$fuzzy_match", w.fuzzy_match_weight] },
                 "markov": { "$multiply": ["$markov", w.markov_weight] },
@@ -285,6 +297,8 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
                     { "$ifNull": ["$embedding_similarity", 0.0] },
                     w.embedding_weight
                 ] },
+                "relevance": "$relevance",
+                "recency_factor": "$recency_factor",
             }
         }
     });
@@ -329,8 +343,8 @@ fn parse_results(cursor_results: Vec<Document>) -> Vec<PipelineScoredResult> {
             let mut breakdown = HashMap::new();
             if let Ok(bd) = d.get_document("breakdown") {
                 for key in &[
-                    "repo_match", "cwd_match", "recency", "frequency",
-                    "fuzzy_match", "markov", "embedding_similarity",
+                    "repo_match", "cwd_match", "frequency", "fuzzy_match",
+                    "markov", "embedding_similarity", "relevance", "recency_factor",
                 ] {
                     breakdown.insert(key.to_string(), bd.get_f64(key).unwrap_or(0.0));
                 }
@@ -577,7 +591,7 @@ mod integration_tests {
 
             // Every result must carry the score keys the demo UI expects.
             for r in &results {
-                for key in ["repo_match", "cwd_match", "recency", "frequency", "fuzzy_match", "markov"] {
+                for key in ["repo_match", "cwd_match", "frequency", "fuzzy_match", "markov", "recency_factor"] {
                     assert!(
                         r.breakdown.contains_key(key),
                         "result for q={query:?} prev={prev:?} missing key {key}: {:?}",

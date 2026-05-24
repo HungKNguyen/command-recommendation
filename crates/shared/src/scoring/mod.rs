@@ -118,6 +118,22 @@ pub fn markov_blend_score(
     }
 }
 
+/// Compute the recency multiplier for a candidate. `half_life_hours == 0` disables
+/// decay (returns 1.0). Otherwise: `max(floor, exp(-Δt_hours * ln2 / H))`.
+pub fn recency_multiplier(
+    now: chrono::DateTime<chrono::Utc>,
+    last_seen: chrono::DateTime<chrono::Utc>,
+    half_life_hours: f64,
+    floor: f64,
+) -> f64 {
+    if half_life_hours <= 0.0 {
+        return 1.0;
+    }
+    let hours_ago = ((now - last_seen).num_seconds() as f64 / 3600.0).max(0.0);
+    let raw = (-hours_ago * std::f64::consts::LN_2 / half_life_hours).exp();
+    raw.max(floor.clamp(0.0, 1.0))
+}
+
 fn score_single(
     candidate: CommandCandidate,
     context: &ScoringContext,
@@ -130,69 +146,72 @@ fn score_single(
     let repo_score = if let (Some(ref current), Some(ref cmd_repo)) =
         (&context.current_repo, &candidate.command.repo)
     {
-        if current == cmd_repo {
-            1.0
-        } else {
-            0.0
-        }
+        if current == cmd_repo { 1.0 } else { 0.0 }
     } else {
         0.0
     };
-    breakdown.insert("repo_match".to_string(), repo_score * w.repo_weight);
+    let repo_contribution = repo_score * w.repo_weight;
+    breakdown.insert("repo_match".to_string(), repo_contribution);
 
     // 2. CWD match: medium boost if command was run in the same directory
-    let cwd_score = if candidate.command.cwd == context.current_cwd {
-        1.0
-    } else {
-        0.0
-    };
-    breakdown.insert("cwd_match".to_string(), cwd_score * w.cwd_weight);
+    let cwd_score = if candidate.command.cwd == context.current_cwd { 1.0 } else { 0.0 };
+    let cwd_contribution = cwd_score * w.cwd_weight;
+    breakdown.insert("cwd_match".to_string(), cwd_contribution);
 
-    // 3. Recency: exponential decay based on time since command was run
-    let hours_ago = (context.now - candidate.command.timestamp).num_seconds() as f64 / 3600.0;
-    let half_life = w.recency_half_life_hours.max(0.01); // avoid division by zero
-    let recency_score = (-(hours_ago.max(0.0)) * (2.0_f64.ln() / half_life)).exp();
-    breakdown.insert("recency".to_string(), recency_score * w.recency_weight);
-
-    // 4. Frequency: normalized count from backend (how many times this command was recorded)
+    // 3. Frequency: normalized count from backend
     let freq = candidate.raw_scores.get("frequency").copied().unwrap_or(1.0);
     let frequency_score = freq / max_freq;
-    breakdown.insert("frequency".to_string(), frequency_score * w.frequency_weight);
+    let frequency_contribution = frequency_score * w.frequency_weight;
+    breakdown.insert("frequency".to_string(), frequency_contribution);
 
-    // 5. Fuzzy text match: simple similarity between query and command text
+    // 4. Fuzzy text match: simple similarity between query and command text
     let fuzzy_score = fuzzy_match_score(&context.query, &candidate.command.command);
-    breakdown.insert("fuzzy_match".to_string(), fuzzy_score * w.fuzzy_match_weight);
+    let fuzzy_contribution = fuzzy_score * w.fuzzy_match_weight;
+    breakdown.insert("fuzzy_match".to_string(), fuzzy_contribution);
 
-    // 6. Markov chain: 3-level Bayesian shrinkage — CWD → repo → global.
+    // 5. Markov chain: 3-level Bayesian shrinkage — CWD → repo → global.
     let markov_score = markov_blend_score(
         &candidate.command.command,
         &context.current_cwd,
         &context.markov_transitions,
         &context.global_markov_transitions,
     );
-    breakdown.insert("markov".to_string(), markov_score * w.markov_weight);
+    let markov_contribution = markov_score * w.markov_weight;
+    breakdown.insert("markov".to_string(), markov_contribution);
 
-    // 7. Embedding similarity: use raw backend score if available
+    // 6. Embedding similarity: use raw backend score if available
     let embedding_score = candidate
         .raw_scores
         .get("embedding_similarity")
         .copied()
         .unwrap_or(0.0);
-    breakdown.insert(
-        "embedding_similarity".to_string(),
-        embedding_score * w.embedding_weight,
-    );
+    let embedding_contribution = embedding_score * w.embedding_weight;
+    breakdown.insert("embedding_similarity".to_string(), embedding_contribution);
 
-    // Include raw backend scores in breakdown
+    // Relevance: sum of the weighted signals.
+    let relevance = repo_contribution
+        + cwd_contribution
+        + frequency_contribution
+        + fuzzy_contribution
+        + markov_contribution
+        + embedding_contribution;
+    breakdown.insert("relevance".to_string(), relevance);
+
+    // Recency: global multiplier on relevance.
+    let recency_factor = recency_multiplier(
+        context.now,
+        candidate.command.timestamp,
+        w.recency_half_life_hours,
+        w.recency_floor,
+    );
+    breakdown.insert("recency_factor".to_string(), recency_factor);
+
+    let total = relevance * recency_factor;
+
+    // Include raw backend scores in breakdown for debugging
     for (key, value) in &candidate.raw_scores {
         breakdown.insert(format!("raw_{key}"), *value);
     }
-
-    let total: f64 = breakdown
-        .iter()
-        .filter(|(k, _)| !k.starts_with("raw_"))
-        .map(|(_, v)| v)
-        .sum();
 
     Recommendation {
         command: candidate.command.command,
@@ -319,8 +338,43 @@ mod tests {
         ];
 
         let results = score_candidates(candidates, &ctx);
-        // More recent command should have higher recency score
-        assert!(results[0].score_breakdown["recency"] > results[1].score_breakdown["recency"]);
+        // More recent command has a higher recency_factor multiplier.
+        assert!(results[0].score_breakdown["recency_factor"]
+            > results[1].score_breakdown["recency_factor"]);
+        // The factor folds into total: total = relevance * recency_factor.
+        let r0 = &results[0];
+        let r1 = &results[1];
+        let expected_total_0 = r0.score_breakdown["relevance"] * r0.score_breakdown["recency_factor"];
+        let expected_total_1 = r1.score_breakdown["relevance"] * r1.score_breakdown["recency_factor"];
+        assert!((r0.score - expected_total_0).abs() < 1e-9);
+        assert!((r1.score - expected_total_1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_recency_floor_keeps_stale_relevance_visible() {
+        let mut ctx = default_context();
+        // High floor → stale commands keep at least floor * relevance
+        ctx.weights.recency_floor = 0.25;
+        ctx.weights.recency_half_life_hours = 1.0;  // very aggressive decay
+        let mut candidate = make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 24 * 365, 1.0);
+        candidate.raw_scores.insert("frequency".to_string(), 1.0);
+        let results = score_candidates(vec![candidate], &ctx);
+        let r = &results[0];
+        // recency_factor is clamped to floor regardless of how stale the candidate is.
+        assert!((r.score_breakdown["recency_factor"] - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_recency_half_life_zero_disables_decay() {
+        let mut ctx = default_context();
+        ctx.weights.recency_half_life_hours = 0.0; // sentinel
+        ctx.weights.recency_floor = 0.0;
+        let fresh = make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 0, 1.0);
+        let ancient = make_candidate("cargo build", "/my-repo/src", Some("/my-repo"), 24 * 365 * 10, 1.0);
+        let results = score_candidates(vec![fresh, ancient], &ctx);
+        for r in &results {
+            assert!((r.score_breakdown["recency_factor"] - 1.0).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -428,11 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn test_scoring_ignores_transition_last_seen() {
+        // Lock in the invariant: scoring output must NOT depend on `last_seen`.
+        // Recency-aware retention lives in prune_transitions, not score_candidates.
+        let mut ctx_fresh = default_context();
+        ctx_fresh.markov_transitions = vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 8, last_seen: chrono::Utc::now() },
+        ];
+        let mut ctx_stale = default_context();
+        ctx_stale.markov_transitions = vec![
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 8, last_seen: chrono::Utc::now() - chrono::Duration::days(365) },
+        ];
+        let cands = vec![make_candidate("cargo test", "/my-repo/src", Some("/my-repo"), 1, 1.0)];
+        let fresh_score = score_candidates(cands.clone(), &ctx_fresh)[0].score_breakdown["markov"];
+        let stale_score = score_candidates(cands, &ctx_stale)[0].score_breakdown["markov"];
+        assert!((fresh_score - stale_score).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn test_markov_boost() {
         let mut ctx = default_context();
         ctx.markov_transitions = vec![
-            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 8 },
-            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 2 },
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 8, last_seen: chrono::Utc::now() },
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 2, last_seen: chrono::Utc::now() },
         ];
 
         let candidates = vec![
@@ -477,7 +549,7 @@ mod tests {
     fn test_markov_unknown_command_is_zero() {
         let mut ctx = default_context();
         ctx.markov_transitions = vec![
-            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 5 },
+            Transition { from_command: "prev".into(), to_command: "cargo test".into(), cwd: "/my-repo/src".into(), count: 5, last_seen: chrono::Utc::now() },
         ];
 
         // "cargo build" is not in the transitions map
@@ -498,7 +570,7 @@ mod tests {
         let mut ctx = default_context();
         // Strong Markov signal for "cargo run" which would otherwise rank lower
         ctx.markov_transitions = vec![
-            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 10 },
+            Transition { from_command: "prev".into(), to_command: "cargo run".into(), cwd: "/my-repo/src".into(), count: 10, last_seen: chrono::Utc::now() },
         ];
 
         let candidates = vec![
@@ -520,8 +592,8 @@ mod tests {
         let mut ctx = default_context();
         ctx.markov_transitions = vec![]; // new repo, no history
         ctx.global_markov_transitions = vec![
-            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8 },
-            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2 },
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8, last_seen: chrono::Utc::now() },
+            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2, last_seen: chrono::Utc::now() },
         ];
 
         let candidates = vec![
@@ -545,13 +617,13 @@ mod tests {
         // Repo has local history that agrees with global — local signal strengthens.
         let mut ctx = default_context();
         ctx.markov_transitions = vec![
-            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3 },
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3, last_seen: chrono::Utc::now() },
         ];
         ctx.global_markov_transitions = vec![
-            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8 },
-            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2 },
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/other-repo".into(), count: 8, last_seen: chrono::Utc::now() },
+            Transition { from_command: "git add .".into(), to_command: "git push".into(), cwd: "/other-repo".into(), count: 2, last_seen: chrono::Utc::now() },
             // Include the repo-local row too (global is a superset)
-            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3 },
+            Transition { from_command: "git add .".into(), to_command: "git commit".into(), cwd: "/my-repo/src".into(), count: 3, last_seen: chrono::Utc::now() },
         ];
 
         let candidates = vec![
@@ -639,6 +711,8 @@ mod tests {
     fn test_embedding_similarity_contributes_to_total() {
         let mut ctx = default_context();
         ctx.weights.embedding_weight = 2.0;
+        // Disable recency decay so the test math reflects the relevance sum exactly.
+        ctx.weights.recency_half_life_hours = 0.0;
 
         // Two identical candidates, one with embedding similarity, one without
         let candidates = vec![

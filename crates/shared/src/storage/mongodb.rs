@@ -101,12 +101,25 @@ impl MongoDbStore {
             IndexModel::builder()
                 .keys(doc! { "repo": 1, "from_command": 1 })
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "last_seen": 1 })
+                .build(),
         ];
 
         self.transitions
             .create_indexes(transition_indexes)
             .await
             .map_err(map_db_err)?;
+
+        // Backfill `last_seen` on any pre-existing rows that lack it.
+        let now_bson = bson::DateTime::from_millis(chrono::Utc::now().timestamp_millis());
+        let _ = self
+            .transitions
+            .update_many(
+                doc! { "last_seen": { "$exists": false } },
+                doc! { "$set": { "last_seen": now_bson } },
+            )
+            .await;
 
         Ok(())
     }
@@ -571,8 +584,10 @@ impl HistoryStore for MongoDbStore {
             "from_command": from_command,
             "to_command": to_command,
         };
+        let now_bson = bson::DateTime::from_millis(chrono::Utc::now().timestamp_millis());
         let update = doc! {
             "$inc": { "count": 1_i64 },
+            "$set": { "last_seen": now_bson },
             "$setOnInsert": {
                 "repo": repo,
                 "cwd": cwd,
@@ -610,8 +625,10 @@ impl HistoryStore for MongoDbStore {
             "from_command": from_command,
             "to_command": to_command,
         };
+        let now_bson = bson::DateTime::from_millis(chrono::Utc::now().timestamp_millis());
         let update = doc! {
             "$inc": { "count": count as i64 },
+            "$set": { "last_seen": now_bson },
             "$setOnInsert": {
                 "repo": repo,
                 "cwd": cwd,
@@ -678,11 +695,17 @@ impl HistoryStore for MongoDbStore {
         let mut transitions = Vec::new();
         while let Some(doc_result) = cursor.next().await {
             let doc = doc_result.map_err(map_db_err)?;
+            let last_seen = match doc.get_datetime("last_seen") {
+                Ok(ts) => DateTime::<Utc>::from_timestamp_millis(ts.timestamp_millis())
+                    .unwrap_or_else(chrono::Utc::now),
+                Err(_) => chrono::Utc::now(),
+            };
             transitions.push(Transition {
                 from_command: doc.get_str("from_command").map_err(map_db_err)?.to_string(),
                 to_command: doc.get_str("to_command").map_err(map_db_err)?.to_string(),
                 cwd: doc.get_str("cwd").unwrap_or("").to_string(),
                 count: doc.get_i64("count").map_err(map_db_err)? as u64,
+                last_seen,
             });
         }
 
@@ -706,11 +729,17 @@ impl HistoryStore for MongoDbStore {
         let mut transitions = Vec::new();
         while let Some(doc_result) = cursor.next().await {
             let doc = doc_result.map_err(map_db_err)?;
+            let last_seen = match doc.get_datetime("last_seen") {
+                Ok(ts) => DateTime::<Utc>::from_timestamp_millis(ts.timestamp_millis())
+                    .unwrap_or_else(chrono::Utc::now),
+                Err(_) => chrono::Utc::now(),
+            };
             transitions.push(Transition {
                 from_command: doc.get_str("from_command").map_err(map_db_err)?.to_string(),
                 to_command: doc.get_str("to_command").map_err(map_db_err)?.to_string(),
                 cwd: doc.get_str("cwd").unwrap_or("").to_string(),
                 count: doc.get_i64("count").map_err(map_db_err)? as u64,
+                last_seen,
             });
         }
 
@@ -839,6 +868,69 @@ impl HistoryStore for MongoDbStore {
         }
 
         Ok(total_deleted)
+    }
+
+    async fn prune_transitions(
+        &self,
+        max_transitions: u64,
+        half_life_hours: f64,
+        floor: f64,
+    ) -> Result<u64, StorageError> {
+        if max_transitions == 0 {
+            return Ok(0);
+        }
+        use futures_util::StreamExt;
+        let total = self
+            .transitions
+            .count_documents(doc! {})
+            .await
+            .map_err(map_db_err)?;
+        if total <= max_transitions {
+            return Ok(0);
+        }
+        let to_drop = (total - max_transitions) as usize;
+
+        let mut cursor = self
+            .transitions
+            .find(doc! {})
+            .await
+            .map_err(map_db_err)?;
+        let now = chrono::Utc::now();
+        let half_life = half_life_hours.max(0.01);
+        let floor = floor.clamp(0.0, 1.0);
+        let ln2 = std::f64::consts::LN_2;
+        let mut weighted: Vec<(Bson, f64)> = Vec::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let id = match doc.get("_id") {
+                Some(b) => b.clone(),
+                None => continue,
+            };
+            let count = doc.get_i64("count").unwrap_or(0) as f64;
+            let last_seen = match doc.get_datetime("last_seen") {
+                Ok(ts) => DateTime::<Utc>::from_timestamp_millis(ts.timestamp_millis())
+                    .unwrap_or(now),
+                Err(_) => now,
+            };
+            let dt_hours = ((now - last_seen).num_seconds() as f64 / 3600.0).max(0.0);
+            let factor = ((-(dt_hours) * ln2 / half_life).exp()).max(floor);
+            let w = count * factor;
+            weighted.push((id, w));
+        }
+        weighted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        weighted.truncate(to_drop);
+
+        let mut deleted = 0u64;
+        for batch in weighted.chunks(500) {
+            let ids: Vec<Bson> = batch.iter().map(|(id, _)| id.clone()).collect();
+            let res = self
+                .transitions
+                .delete_many(doc! { "_id": { "$in": ids } })
+                .await
+                .map_err(map_db_err)?;
+            deleted += res.deleted_count;
+        }
+        Ok(deleted)
     }
 }
 

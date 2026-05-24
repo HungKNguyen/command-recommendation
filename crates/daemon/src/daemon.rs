@@ -113,20 +113,39 @@ async fn async_daemon(config: Config) {
 
     // Spawn background prune task if retention is configured
     let retention = config.retention.clone();
+    let half_life_hours = config.scoring.search_overlay.recency_half_life_hours;
+    let recency_floor = config.scoring.search_overlay.recency_floor;
     if retention.prune_interval_hours > 0
-        && (retention.max_commands > 0 || retention.max_age_days > 0)
+        && (retention.max_commands > 0
+            || retention.max_age_days > 0
+            || retention.max_transitions > 0)
     {
         let prune_store = store.clone();
         tokio::spawn(async move {
-            // Run once immediately at startup to catch up
-            match prune_store
-                .prune_commands(retention.max_commands, retention.max_age_days)
-                .await
-            {
-                Ok(0) => {}
-                Ok(n) => tracing::info!("Startup prune: removed {n} old commands"),
-                Err(e) => tracing::warn!("Startup prune failed: {e}"),
-            }
+            let run_once = |label: &'static str| {
+                let store = prune_store.clone();
+                let retention = retention.clone();
+                async move {
+                    match store
+                        .prune_commands(retention.max_commands, retention.max_age_days)
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!("{label} prune: removed {n} old commands"),
+                        Err(e) => tracing::warn!("{label} prune (commands) failed: {e}"),
+                    }
+                    match store
+                        .prune_transitions(retention.max_transitions, half_life_hours, recency_floor)
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!("{label} prune: evicted {n} cold transitions"),
+                        Err(e) => tracing::warn!("{label} prune (transitions) failed: {e}"),
+                    }
+                }
+            };
+
+            run_once("Startup").await;
 
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(
                 retention.prune_interval_hours * 3600,
@@ -134,14 +153,7 @@ async fn async_daemon(config: Config) {
             interval.tick().await; // skip the immediate first tick (already ran above)
             loop {
                 interval.tick().await;
-                match prune_store
-                    .prune_commands(retention.max_commands, retention.max_age_days)
-                    .await
-                {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!("Pruned {n} old commands"),
-                    Err(e) => tracing::warn!("Prune failed: {e}"),
-                }
+                run_once("Periodic").await;
             }
         });
     }

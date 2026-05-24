@@ -56,12 +56,12 @@ struct RescoreParams {
     limit: usize,
     repo_weight: Option<f64>,
     cwd_weight: Option<f64>,
-    recency_weight: Option<f64>,
     frequency_weight: Option<f64>,
     fuzzy_match_weight: Option<f64>,
     markov_weight: Option<f64>,
     embedding_weight: Option<f64>,
     recency_half_life_hours: Option<f64>,
+    recency_floor: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -107,12 +107,12 @@ struct ScoredResult {
 struct WeightsInfo {
     repo_weight: f64,
     cwd_weight: f64,
-    recency_weight: f64,
     frequency_weight: f64,
     fuzzy_match_weight: f64,
     markov_weight: f64,
     embedding_weight: f64,
     recency_half_life_hours: f64,
+    recency_floor: f64,
 }
 
 impl From<&ScoringWeights> for WeightsInfo {
@@ -120,12 +120,12 @@ impl From<&ScoringWeights> for WeightsInfo {
         Self {
             repo_weight: w.repo_weight,
             cwd_weight: w.cwd_weight,
-            recency_weight: w.recency_weight,
             frequency_weight: w.frequency_weight,
             fuzzy_match_weight: w.fuzzy_match_weight,
             markov_weight: w.markov_weight,
             embedding_weight: w.embedding_weight,
             recency_half_life_hours: w.recency_half_life_hours,
+            recency_floor: w.recency_floor,
         }
     }
 }
@@ -271,9 +271,6 @@ async fn handle_rescore(
     if let Some(v) = params.cwd_weight {
         weights.cwd_weight = v;
     }
-    if let Some(v) = params.recency_weight {
-        weights.recency_weight = v;
-    }
     if let Some(v) = params.frequency_weight {
         weights.frequency_weight = v;
     }
@@ -288,6 +285,9 @@ async fn handle_rescore(
     }
     if let Some(v) = params.recency_half_life_hours {
         weights.recency_half_life_hours = v;
+    }
+    if let Some(v) = params.recency_floor {
+        weights.recency_floor = v;
     }
 
     let context = ScoringContext {

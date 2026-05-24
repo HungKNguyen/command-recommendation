@@ -199,53 +199,70 @@ keybinding = "ctrl-g"
 # Debounce interval for prefix predictions in milliseconds (default: 100)
 debounce_ms = 100
 
-# Scoring weights — tune how recommendations are ranked.
-# Higher weight = more influence on the final score.
+# Scoring — tune how recommendations are ranked.
 #
-# All seven signals fire in all three interaction modes (search overlay, ghost
-# text, predict next). Each mode has its own fully-independent weight profile —
-# there is no inheritance between profiles. If a subtable is omitted entirely,
-# the per-mode defaults shown below apply. If a field within a present subtable
-# is missing, it falls back to the global per-field default (which matches the
-# search_overlay default).
+# Scoring is two-stage:
+#
+#   relevance = repo*w_repo + cwd*w_cwd + freq*w_freq + fuzzy*w_fuzzy
+#             + markov*w_markov + embedding*w_emb
+#   total     = relevance * max(recency_floor, exp(-Δt * ln2 / recency_half_life_hours))
+#
+# So `recency` isn't one weighted signal among many — it's a global multiplier
+# on the relevance sum. A command's recency contribution **halves every
+# `recency_half_life_hours` hours of disuse**, never falling below
+# `recency_floor` × its relevance (so a strongly relevant ancient command
+# isn't driven to zero).
+#
+# Set `recency_half_life_hours = 0` to disable the multiplier entirely
+# (multiplier is always 1.0).
+#
+# Each interaction mode (search overlay, ghost text, predict next) has its
+# own fully-independent profile — no inheritance between profiles.
 
 [scoring.search_overlay]
-repo_weight = 3.0               # Boost for commands from the same git repo
-cwd_weight = 2.0                # Boost for commands from the same directory
-recency_weight = 1.5            # Boost for recently-run commands
-frequency_weight = 1.0          # Boost for frequently-run commands
-fuzzy_match_weight = 1.5        # Boost for fuzzy text match against query
-markov_weight = 2.5             # Boost for Markov chain (command sequence) match
-embedding_weight = 2.0          # Embedding similarity (neural-embeddings feature only)
-recency_half_life_hours = 24.0  # How fast recency decays (lower = faster decay)
-candidate_pool_size = 200       # Candidates fetched from DB before scoring
+repo_weight = 3.0                # Same git repo
+cwd_weight = 2.0                 # Same directory
+frequency_weight = 1.0           # GROUP BY count from the DB
+fuzzy_match_weight = 1.5         # Query against command text
+markov_weight = 2.5              # Transition from previous_command
+embedding_weight = 2.0           # neural-embeddings feature only
+recency_half_life_hours = 720.0  # 30 days — "what have I been doing"
+recency_floor = 0.1              # Stale commands keep ≥ 10% of relevance
+candidate_pool_size = 200
 
 [scoring.ghost_text]
 repo_weight = 3.0
 cwd_weight = 2.0
-recency_weight = 2.0            # Higher than overlay — completions skew toward recent commands
 frequency_weight = 1.0
-fuzzy_match_weight = 2.0        # Higher — prefix match is the primary signal
-markov_weight = 1.5             # Lower — less reliable without full query context
+fuzzy_match_weight = 2.0         # Higher — prefix match is the primary signal
+markov_weight = 1.5              # Lower — less reliable without full query context
 embedding_weight = 2.0
-recency_half_life_hours = 24.0
+recency_half_life_hours = 168.0  # 1 week — sharper, what you're doing now
+recency_floor = 0.1
 candidate_pool_size = 200
 
 [scoring.predict_next]
 repo_weight = 3.0
 cwd_weight = 2.0
-recency_weight = 0.5            # De-emphasised vs. transition probability
 frequency_weight = 0.5
-fuzzy_match_weight = 0.0        # No text query, so irrelevant
-markov_weight = 4.0             # Primary signal: what command usually follows the last one
+fuzzy_match_weight = 0.0         # No text query, so irrelevant
+markov_weight = 4.0              # Primary signal: what usually follows the last command
 embedding_weight = 2.0
-recency_half_life_hours = 24.0
+recency_half_life_hours = 336.0  # 2 weeks — adapts to workflow drift
+recency_floor = 0.1
 candidate_pool_size = 200
 
-# Data retention — automatic cleanup of old commands.
+# Data retention — automatic cleanup of old commands and cold Markov edges.
+# Transition pruning uses the SAME formula and floor as scoring above (taken
+# from scoring.search_overlay), so an edge that scoring still values is also
+# kept by the prune.
 [retention]
-max_commands = 50000    # Keep at most this many commands (0 = unlimited)
-max_age_days = 365      # Delete commands older than this (0 = unlimited)
+max_commands = 50000     # Keep at most this many commands (0 = unlimited)
+max_age_days = 365       # Delete commands older than this (0 = unlimited)
+max_transitions = 50000  # Cap on unique Markov transitions; weakest edges
+                         # (by `count * max(floor, exp(-Δt / half_life))`,
+                         # using search_overlay's half-life and floor) are
+                         # evicted on the next prune tick. 0 = unlimited.
 prune_interval_hours = 24  # How often the daemon checks for pruning (0 = disabled)
 
 # Feature toggles — enable/disable shell plugin behaviors.
@@ -324,7 +341,7 @@ cargo build --release --features mongo-pipeline
 cargo build --release --features neural-embeddings,mongo-pipeline
 ```
 
-This moves all 7 scoring signals into a single MongoDB aggregation pipeline — repo match, cwd match, recency (exponential decay via `$exp`), frequency (normalized via `$setWindowFields`), fuzzy text match (word-prefix overlap via `$split`/`$filter`/`$indexOfCP`), Markov chain prediction (`$lookup` to transitions collection), and embedding similarity (`$vectorSearch`).
+This moves all scoring into a single MongoDB aggregation pipeline — repo match, cwd match, frequency (normalized via `$setWindowFields`), fuzzy text match (word-prefix overlap via `$split`/`$filter`/`$indexOfCP`), Markov chain prediction (`$lookup` to transitions collection), and embedding similarity (`$vectorSearch`) are summed into `relevance`, then multiplied by `recency_factor = max(floor, $exp(...))` for the final total.
 
 The debug server (`command-rec demo`) shows a toggle between Rust scoring and MongoDB pipeline scoring when this feature is enabled with a MongoDB backend, allowing side-by-side comparison.
 

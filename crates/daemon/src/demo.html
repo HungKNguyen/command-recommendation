@@ -111,16 +111,18 @@
 </div>
 
 <script>
-const SIGNAL_KEYS = ['repo_match','cwd_match','recency','frequency','fuzzy_match','markov','embedding_similarity'];
+// Signals that contribute to *relevance* (sum). `recency_factor` is the
+// multiplier on top of that sum.
+const SIGNAL_KEYS = ['repo_match','cwd_match','frequency','fuzzy_match','markov','embedding_similarity'];
 const WEIGHT_DEFS = [
   { key: 'repo_weight', label: 'Repo', min: 0, max: 10, step: 0.1 },
   { key: 'cwd_weight', label: 'CWD', min: 0, max: 10, step: 0.1 },
-  { key: 'recency_weight', label: 'Recency', min: 0, max: 10, step: 0.1 },
   { key: 'frequency_weight', label: 'Frequency', min: 0, max: 10, step: 0.1 },
   { key: 'fuzzy_match_weight', label: 'Fuzzy', min: 0, max: 10, step: 0.1 },
   { key: 'markov_weight', label: 'Markov', min: 0, max: 10, step: 0.1 },
   { key: 'embedding_weight', label: 'Embed', min: 0, max: 10, step: 0.1 },
-  { key: 'recency_half_life_hours', label: 'Half-life', min: 1, max: 168, step: 1 },
+  { key: 'recency_half_life_hours', label: 'Half-life (h)', min: 0, max: 2160, step: 1 },
+  { key: 'recency_floor', label: 'Recency floor', min: 0, max: 1, step: 0.05 },
 ];
 
 let defaultWeights = {};
@@ -192,21 +194,30 @@ function renderResults(scored, weights) {
   // Find max per column for coloring
   const maxes = {};
   SIGNAL_KEYS.forEach(k => { maxes[k] = Math.max(...scored.map(r => r.breakdown[k] || 0)); });
+  const maxRelevance = Math.max(...scored.map(r => r.breakdown.relevance || 0));
   const maxTotal = Math.max(...scored.map(r => r.total_score));
 
-  head.innerHTML = '<th>#</th><th>Command</th><th class="score-cell">Total</th>' +
-    SIGNAL_KEYS.map(k => `<th class="score-cell">${k.replace('_',' ')}</th>`).join('');
+  // Layout: signal columns sum to Relevance, then × Recency = Total.
+  head.innerHTML = '<th>#</th><th>Command</th>' +
+    SIGNAL_KEYS.map(k => `<th class="score-cell">${k.replace('_',' ')}</th>`).join('') +
+    '<th class="score-cell">= relevance</th>' +
+    '<th class="score-cell">× recency</th>' +
+    '<th class="score-cell">Total</th>';
 
   body.innerHTML = scored.map(r => {
     const cols = SIGNAL_KEYS.map(k => {
       const v = r.breakdown[k] || 0;
       return `<td class="score-cell" style="background:${scoreColor(v, maxes[k])}">${v.toFixed(2)}</td>`;
     }).join('');
+    const relevance = r.breakdown.relevance || 0;
+    const recencyFactor = r.breakdown.recency_factor !== undefined ? r.breakdown.recency_factor : 1;
     return `<tr>
       <td>${r.rank}</td>
       <td class="cmd">${escHtml(r.command)}</td>
-      <td class="score-cell" style="background:${scoreColor(r.total_score, maxTotal)}"><b>${r.total_score.toFixed(2)}</b></td>
       ${cols}
+      <td class="score-cell" style="background:${scoreColor(relevance, maxRelevance)}">${relevance.toFixed(2)}</td>
+      <td class="score-cell">${recencyFactor.toFixed(2)}</td>
+      <td class="score-cell" style="background:${scoreColor(r.total_score, maxTotal)}"><b>${r.total_score.toFixed(2)}</b></td>
     </tr>`;
   }).join('');
 }
