@@ -175,6 +175,12 @@ function _command_rec_postexec --on-event fish_postexec
         return
     end
 
+    # Honor explicit opt-out: when a `command-rec` invocation passes --no-capture,
+    # drop it so self-referential operations don't re-pollute history.
+    if string match -q 'command-rec*' -- "$cmd"; and string match -q '*--no-capture*' -- "$cmd"
+        return
+    end
+
     _command_rec_capture "$cmd" "$exit_code"
 
     # Track for Markov context in subsequent overlay / ghost-text queries.
@@ -447,6 +453,21 @@ function _command_rec_overlay
         else if test "$char" = \x03
             # Ctrl-C
             break
+        else if test "$char" = \x18
+            # Ctrl-X: delete the selected entry from history and refresh.
+            if test (count $_crec_cmds) -gt 0 -a $selected -lt (count $_crec_cmds)
+                set -l _crec_doomed $_crec_cmds[(math $selected + 1)]
+                if test -n "$_crec_doomed"
+                    "$COMMAND_REC_BIN" delete --no-capture "$_crec_doomed" >/dev/null 2>&1
+                    _command_rec_overlay_fetch "$query"
+                    if test $selected -ge (count $_crec_cmds)
+                        set selected (math (count $_crec_cmds) - 1)
+                    end
+                    if test $selected -lt 0
+                        set selected 0
+                    end
+                end
+            end
         else if string match -qr '[[:print:]]' -- "$char"
             # Printable character
             set query "$query$char"

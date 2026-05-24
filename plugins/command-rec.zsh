@@ -148,6 +148,13 @@ _command_rec_precmd() {
     # Skip empty commands and common navigation
     [[ -z "${cmd// /}" ]] && return
 
+    # Honor explicit opt-out: when a `command-rec` invocation passes --no-capture,
+    # drop it so self-referential operations (e.g., `command-rec delete`) don't
+    # re-pollute history right after cleaning it up.
+    if [[ "$cmd" == command-rec* && "$cmd" == *--no-capture* ]]; then
+        return
+    fi
+
     [[ -S "$COMMAND_REC_SOCKET" ]] || return
 
     local cwd="$PWD"
@@ -457,6 +464,18 @@ _command_rec_overlay_widget() {
                 ;;
             $'\x03')
                 break
+                ;;
+            $'\x18')
+                # Ctrl-X: delete the selected entry from history and refresh.
+                if (( ${#_crec_cmds[@]} > 0 && selected < ${#_crec_cmds[@]} )); then
+                    local _crec_doomed="${_crec_cmds[$((selected + 1))]}"
+                    if [[ -n "$_crec_doomed" ]]; then
+                        "$COMMAND_REC_BIN" delete --no-capture "$_crec_doomed" >/dev/null 2>&1
+                        _command_rec_overlay_fetch "$query"
+                        (( selected >= ${#_crec_cmds[@]} )) && selected=$(( ${#_crec_cmds[@]} - 1 ))
+                        (( selected < 0 )) && selected=0
+                    fi
+                fi
                 ;;
             [[:print:]]|' ')
                 query+="$char"

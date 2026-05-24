@@ -23,6 +23,19 @@ pub struct PredictNextResponse {
     pub recommendations: Vec<Recommendation>,
 }
 
+/// Request the daemon to purge a command from history and transitions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCommand {
+    pub command: String,
+}
+
+/// The daemon's response to a DeleteCommand request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCommandResponse {
+    pub commands_removed: u64,
+    pub transitions_removed: u64,
+}
+
 /// A status query to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {}
@@ -43,6 +56,7 @@ pub enum IpcRequest {
     SearchRequest(SearchQuery),
     PredictNext(PredictNext),
     Status(Status),
+    DeleteCommand(DeleteCommand),
 }
 
 /// All possible responses from the daemon.
@@ -53,6 +67,7 @@ pub enum IpcResponse {
     SearchResponse(SearchResponse),
     PredictNextResponse(PredictNextResponse),
     StatusResponse(StatusResponse),
+    DeleteCommandResponse(DeleteCommandResponse),
     Error { message: String },
 }
 

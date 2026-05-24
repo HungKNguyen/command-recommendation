@@ -55,6 +55,37 @@ pub async fn process_request(
             handle_search_request(req, store, weights).await
         }
         IpcRequest::PredictNext(req) => handle_predict_next(req, store, scoring).await,
+        IpcRequest::DeleteCommand(req) => handle_delete_command(req, store).await,
+    }
+}
+
+async fn handle_delete_command(
+    req: command_rec_shared::DeleteCommand,
+    store: &Arc<dyn command_rec_shared::HistoryStore>,
+) -> IpcResponse {
+    if req.command.is_empty() {
+        return IpcResponse::Error {
+            message: "command is empty".into(),
+        };
+    }
+    if req.command.len() > MAX_COMMAND_LEN {
+        return IpcResponse::Error {
+            message: "command too long".into(),
+        };
+    }
+    match store.delete_command_by_text(&req.command).await {
+        Ok(outcome) => IpcResponse::DeleteCommandResponse(
+            command_rec_shared::DeleteCommandResponse {
+                commands_removed: outcome.commands_removed,
+                transitions_removed: outcome.transitions_removed,
+            },
+        ),
+        Err(e) => {
+            tracing::error!("Failed to delete command: {e}");
+            IpcResponse::Error {
+                message: format!("failed to delete command: {e}"),
+            }
+        }
     }
 }
 

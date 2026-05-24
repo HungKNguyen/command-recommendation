@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 
 use crate::embedder::Embedder;
-use crate::storage::{HistoryStore, StorageError, Transition};
+use crate::storage::{DeleteOutcome, HistoryStore, StorageError, Transition};
 use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
@@ -773,6 +773,76 @@ impl HistoryStore for SqliteStore {
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
     }
 
+    async fn record_transition_bulk(
+        &self,
+        repo: &str,
+        cwd: &str,
+        from_command: &str,
+        to_command: &str,
+        count: u64,
+    ) -> Result<(), StorageError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        let repo = repo.to_string();
+        let cwd = cwd.to_string();
+        let from_command = from_command.to_string();
+        let to_command = to_command.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            conn.execute(
+                "INSERT INTO transitions (repo, cwd, from_command, to_command, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(repo, cwd, from_command, to_command)
+                 DO UPDATE SET count = count + ?5",
+                params![repo, cwd, from_command, to_command, count as i64],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn delete_command_by_text(
+        &self,
+        command: &str,
+    ) -> Result<DeleteOutcome, StorageError> {
+        let conn = self.conn.clone();
+        let command = command.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            let tx = conn.transaction().map_err(map_db_err)?;
+
+            // Commands trigger removes FTS5 + vec_commands rows automatically.
+            let commands_removed = tx
+                .execute("DELETE FROM commands WHERE command = ?1", params![command])
+                .map_err(map_db_err)? as u64;
+
+            let transitions_removed = tx
+                .execute(
+                    "DELETE FROM transitions WHERE from_command = ?1 OR to_command = ?1",
+                    params![command],
+                )
+                .map_err(map_db_err)? as u64;
+
+            tx.commit().map_err(map_db_err)?;
+            Ok(DeleteOutcome {
+                commands_removed,
+                transitions_removed,
+            })
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
     async fn get_transitions(
         &self,
         repo: &str,
@@ -893,6 +963,30 @@ impl HistoryStore for SqliteStore {
                 })
                 .map_err(map_db_err)?;
 
+            let mut set = HashSet::new();
+            for row in rows {
+                set.insert(row.map_err(map_db_err)?);
+            }
+            Ok(set)
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    async fn get_all_command_keys(&self) -> Result<HashSet<(String, String)>, StorageError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+            let mut stmt = conn
+                .prepare("SELECT command, timestamp FROM commands")
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(map_db_err)?;
             let mut set = HashSet::new();
             for row in rows {
                 set.insert(row.map_err(map_db_err)?);
@@ -1692,6 +1786,56 @@ mod tests {
         // Should return metadata from the most recent occurrence
         assert_eq!(results[0].command.cwd, "/new");
         assert_eq!(results[0].command.repo.as_deref(), Some("/new"));
+    }
+
+    #[tokio::test]
+    async fn test_delete_command_purges_commands_and_transitions() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // Two rows of the doomed command + neighbors
+        store.save_command(&make_command("rm -rf /", "/p", Some("/p"), "s1")).await.unwrap();
+        store.save_command(&make_command("rm -rf /", "/p", Some("/p"), "s1")).await.unwrap();
+        store.save_command(&make_command("git status", "/p", Some("/p"), "s1")).await.unwrap();
+
+        // Transitions where doomed appears as both endpoint
+        store.record_transition("/p", "/p", "git status", "rm -rf /").await.unwrap();
+        store.record_transition("/p", "/p", "rm -rf /", "ls").await.unwrap();
+        // Unrelated transition stays
+        store.record_transition("/p", "/p", "git status", "git add").await.unwrap();
+
+        let outcome = store.delete_command_by_text("rm -rf /").await.unwrap();
+        assert_eq!(outcome.commands_removed, 2);
+        assert_eq!(outcome.transitions_removed, 2);
+
+        assert_eq!(store.count_commands().await.unwrap(), 1);
+        let keep = store.get_transitions("/p", "git status").await.unwrap();
+        assert_eq!(keep.len(), 1);
+        assert_eq!(keep[0].to_command, "git add");
+    }
+
+    #[tokio::test]
+    async fn test_delete_command_no_match_is_noop() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.save_command(&make_command("ls", "/p", None, "s1")).await.unwrap();
+        let outcome = store.delete_command_by_text("not-a-command").await.unwrap();
+        assert_eq!(outcome.commands_removed, 0);
+        assert_eq!(outcome.transitions_removed, 0);
+        assert_eq!(store.count_commands().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_record_transition_bulk_increments_in_one_call() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .record_transition_bulk("/p", "/p", "cargo build", "cargo test", 5)
+            .await
+            .unwrap();
+        store
+            .record_transition_bulk("/p", "/p", "cargo build", "cargo test", 3)
+            .await
+            .unwrap();
+        let t = store.get_transitions("/p", "cargo build").await.unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].count, 8);
     }
 
     #[tokio::test]

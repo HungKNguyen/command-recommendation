@@ -32,11 +32,24 @@ enum Commands {
     Stop,
     /// Show daemon status
     Status,
-    /// Import existing shell history
+    /// Import existing shell history, or migrate from another command-rec SQLite DB
     Import {
-        /// Shell type to import from (default: auto-detect)
-        #[arg(long, default_value = "auto")]
-        shell: ShellArg,
+        /// Shell type to import from (default: auto-detect when --from-sqlite is not set)
+        #[arg(long)]
+        shell: Option<ShellArg>,
+        /// Migrate commands + transitions from a command-rec SQLite database file.
+        #[arg(long, value_name = "PATH", conflicts_with = "shell")]
+        from_sqlite: Option<PathBuf>,
+    },
+    /// Delete a command from history and transitions (asks the running daemon)
+    Delete {
+        /// The exact command text to purge
+        command: String,
+        /// Marker recognized by the shell plugin's preexec hook — when present,
+        /// the plugin skips capturing this very `command-rec delete` invocation
+        /// so it doesn't get re-saved into history. The daemon ignores it.
+        #[arg(long)]
+        no_capture: bool,
     },
     /// Launch interactive debug server for exploring scoring
     Demo {
@@ -226,6 +239,122 @@ async fn query_daemon_status(
     }
 }
 
+fn handle_import_from_sqlite(config: &Config, source_path: &Path) {
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+
+    let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
+        BackendChoice::Sqlite => {
+            // Refuse to import a SQLite file into itself.
+            if let Ok(src) = source_path.canonicalize() {
+                if let Ok(dst) = config.sqlite_db_path.canonicalize() {
+                    if src == dst {
+                        eprintln!(
+                            "Source and destination point to the same SQLite file: {}",
+                            src.display()
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, None) {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    eprintln!("Failed to open SQLite database: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        BackendChoice::Mongodb => {
+            let conn_str = config
+                .mongodb_connection_string
+                .as_deref()
+                .unwrap_or("mongodb://localhost:27017");
+            match rt.block_on(command_rec_shared::MongoDbStore::connect(
+                conn_str,
+                &config.mongodb_database_name,
+                None,
+            )) {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    eprintln!("Failed to connect to MongoDB: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+    };
+
+    println!(
+        "Importing from SQLite source {} into configured backend...",
+        source_path.display()
+    );
+    match rt.block_on(command_rec_shared::import_from_sqlite(
+        source_path,
+        store.as_ref(),
+    )) {
+        Ok(result) => {
+            println!(
+                "  Commands: parsed={}, imported={}, skipped={}",
+                result.commands_parsed, result.commands_imported, result.commands_skipped
+            );
+            println!(
+                "  Transitions: parsed={}, imported={}",
+                result.transitions_parsed, result.transitions_imported
+            );
+        }
+        Err(e) => {
+            eprintln!("Import failed: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn handle_delete(config: &Config, command: &str) {
+    if command.trim().is_empty() {
+        eprintln!("delete: command text must not be empty");
+        process::exit(1);
+    }
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    match rt.block_on(send_delete(&config.socket_path, command)) {
+        Ok(resp) => {
+            println!(
+                "Deleted {} command row(s) and {} transition row(s).",
+                resp.commands_removed, resp.transitions_removed
+            );
+        }
+        Err(e) => {
+            eprintln!("delete: {e}");
+            eprintln!("Is the daemon running? Try `command-rec start`.");
+            process::exit(1);
+        }
+    }
+}
+
+async fn send_delete(
+    socket_path: &Path,
+    command: &str,
+) -> Result<command_rec_shared::DeleteCommandResponse, Box<dyn std::error::Error>> {
+    let stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let (reader, mut writer) = tokio::io::split(stream);
+
+    let req = IpcRequest::DeleteCommand(command_rec_shared::DeleteCommand {
+        command: command.to_string(),
+    });
+    let mut msg = serde_json::to_string(&req)?;
+    msg.push('\n');
+    writer.write_all(msg.as_bytes()).await?;
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut line = String::new();
+    buf_reader.read_line(&mut line).await?;
+
+    let resp: IpcResponse = serde_json::from_str(line.trim())?;
+    match resp {
+        IpcResponse::DeleteCommandResponse(r) => Ok(r),
+        IpcResponse::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected response: {other:?}").into()),
+    }
+}
+
 fn handle_import(config: &Config, shell_arg: ShellArg) {
     use command_rec_shared::{
         build_dedup_set, detect_history_files, import_commands, parse_bash_history,
@@ -379,7 +508,11 @@ fn main() {
         Commands::Start => handle_start(&config),
         Commands::Stop => handle_stop(&config),
         Commands::Status => handle_status(&config),
-        Commands::Import { shell } => handle_import(&config, shell),
+        Commands::Import { shell, from_sqlite } => match from_sqlite {
+            Some(path) => handle_import_from_sqlite(&config, &path),
+            None => handle_import(&config, shell.unwrap_or(ShellArg::Auto)),
+        },
+        Commands::Delete { command, no_capture: _ } => handle_delete(&config, &command),
         Commands::Demo { port } => demo_server::run(config, port),
     }
 }
@@ -1115,6 +1248,49 @@ mod tests {
             }
             other => panic!("expected PredictNextResponse, got {:?}", other),
         }
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_command_ipc_roundtrip() {
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        // Capture two commands and a transition
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("git status", "sess-1", Some("/r"))).await;
+        send_and_recv(&mut writer, &mut buf_reader, &make_capture("rm -rf /", "sess-1", Some("/r"))).await;
+        assert_eq!(store.count_commands().await.unwrap(), 2);
+
+        let req = IpcRequest::DeleteCommand(command_rec_shared::DeleteCommand {
+            command: "rm -rf /".to_string(),
+        });
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+        match resp {
+            IpcResponse::DeleteCommandResponse(r) => {
+                assert_eq!(r.commands_removed, 1);
+                // Transition: git status -> rm -rf / (1 row)
+                assert_eq!(r.transitions_removed, 1);
+            }
+            other => panic!("expected DeleteCommandResponse, got {:?}", other),
+        }
+        assert_eq!(store.count_commands().await.unwrap(), 1);
+
+        writer.shutdown().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_capture_records_command_rec_invocations() {
+        // Self-reference is fine: the daemon happily captures `command-rec *`
+        // commands like any other. The shell plugin's preexec is responsible for
+        // skipping captures when --no-capture is passed.
+        let (mut writer, mut buf_reader, handle, store, _tracker) = setup_capture_test().await;
+
+        let req = make_capture("command-rec status", "sess-1", None);
+        let resp = send_and_recv(&mut writer, &mut buf_reader, &req).await;
+        assert!(matches!(resp, IpcResponse::Ack));
+        assert_eq!(store.count_commands().await.unwrap(), 1);
 
         writer.shutdown().await.unwrap();
         handle.await.unwrap();

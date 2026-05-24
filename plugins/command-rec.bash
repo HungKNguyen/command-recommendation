@@ -139,6 +139,12 @@ _command_rec_prompt_command() {
     # Skip empty commands
     [[ -z "${cmd// /}" ]] && return
 
+    # Honor explicit opt-out: when a `command-rec` invocation passes --no-capture,
+    # drop it so self-referential operations don't re-pollute history.
+    if [[ "$cmd" == command-rec* && "$cmd" == *--no-capture* ]]; then
+        return
+    fi
+
     _command_rec_capturing=1
 
     [[ -S "$COMMAND_REC_SOCKET" ]] || return
@@ -467,6 +473,18 @@ _command_rec_overlay() {
                 ;;
             $'\x03')
                 break
+                ;;
+            $'\x18')
+                # Ctrl-X: delete the selected entry from history and refresh.
+                if (( ${#_crec_cmds[@]} > 0 && selected < ${#_crec_cmds[@]} )); then
+                    local _crec_doomed="${_crec_cmds[$selected]}"
+                    if [[ -n "$_crec_doomed" ]]; then
+                        "$COMMAND_REC_BIN" delete --no-capture "$_crec_doomed" >/dev/null 2>&1
+                        _command_rec_overlay_fetch "$query"
+                        (( selected >= ${#_crec_cmds[@]} )) && selected=$(( ${#_crec_cmds[@]} - 1 ))
+                        (( selected < 0 )) && selected=0
+                    fi
+                fi
                 ;;
             [[:print:]]|' ')
                 query+="$char"

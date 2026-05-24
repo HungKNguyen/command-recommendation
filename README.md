@@ -98,6 +98,7 @@ command-rec start       # Start the daemon in background
 command-rec stop        # Stop the daemon
 command-rec status      # Show daemon status, backend, command count
 command-rec import      # Import existing shell history
+command-rec delete      # Purge a command from history + transitions
 ```
 
 ### Daemon lifecycle
@@ -134,6 +135,43 @@ command-rec import --shell fish
 ```
 
 Import is idempotent — running it twice won't create duplicates.
+
+### Migrate from another command-rec SQLite database
+
+To move history from a SQLite-backed install into a different backend (e.g., a
+MongoDB destination), point at the source `.db` file:
+
+```bash
+command-rec import --from-sqlite ~/old-machine/history.db
+```
+
+Imports both commands and aggregated transition counts. Re-running is idempotent
+for commands; transition counts are upserted, so don't replay the same source
+twice into the same destination. Embeddings are not copied — the destination
+recomputes them on `save_command` if `neural-embeddings` is enabled.
+
+### Remove a bad entry
+
+Captured a typo? Purge it from both the command history and the Markov
+transition table:
+
+```bash
+command-rec delete "the typo you ran"
+```
+
+This goes through the running daemon over IPC. Inside the search overlay, press
+`Ctrl-X` to delete the currently-highlighted entry and refresh the list.
+
+The daemon will happily record `command-rec` invocations like any other command.
+To avoid the delete itself getting written back into history, pass `--no-capture`
+— the shell plugin's preexec hook recognizes the flag and skips capture for that
+line:
+
+```bash
+command-rec delete --no-capture "the typo you ran"
+```
+
+The overlay's `Ctrl-X` handler uses `--no-capture` automatically.
 
 ## Configuration
 

@@ -366,7 +366,7 @@ async fn handle_pipeline_search(
         now: chrono::Utc::now(),
         weights: weights.clone(),
         limit: params.limit,
-        candidate_pool_size: Some(state.config.scoring.search_overlay.candidate_pool_size),
+        candidate_pool_size: state.config.scoring.search_overlay.candidate_pool_size,
     };
 
     let (results, pipeline_docs) = mongo

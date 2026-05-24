@@ -9,7 +9,7 @@ use mongodb::{Client, Collection, IndexModel};
 use tracing::{info, warn};
 
 use crate::embedder::Embedder;
-use crate::storage::{HistoryStore, StorageError, Transition};
+use crate::storage::{DeleteOutcome, HistoryStore, StorageError, Transition};
 use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
 
 /// MongoDB-backed implementation of the HistoryStore trait.
@@ -593,6 +593,70 @@ impl HistoryStore for MongoDbStore {
         Ok(())
     }
 
+    async fn record_transition_bulk(
+        &self,
+        repo: &str,
+        cwd: &str,
+        from_command: &str,
+        to_command: &str,
+        count: u64,
+    ) -> Result<(), StorageError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let filter = doc! {
+            "repo": repo,
+            "cwd": cwd,
+            "from_command": from_command,
+            "to_command": to_command,
+        };
+        let update = doc! {
+            "$inc": { "count": count as i64 },
+            "$setOnInsert": {
+                "repo": repo,
+                "cwd": cwd,
+                "from_command": from_command,
+                "to_command": to_command,
+            }
+        };
+        let options = mongodb::options::UpdateOptions::builder()
+            .upsert(true)
+            .build();
+
+        self.transitions
+            .update_one(filter, update)
+            .with_options(options)
+            .await
+            .map_err(map_db_err)?;
+
+        Ok(())
+    }
+
+    async fn delete_command_by_text(
+        &self,
+        command: &str,
+    ) -> Result<DeleteOutcome, StorageError> {
+        let cmd_result = self
+            .commands
+            .delete_many(doc! { "command": command })
+            .await
+            .map_err(map_db_err)?;
+        let trans_result = self
+            .transitions
+            .delete_many(doc! {
+                "$or": [
+                    { "from_command": command },
+                    { "to_command": command },
+                ]
+            })
+            .await
+            .map_err(map_db_err)?;
+        Ok(DeleteOutcome {
+            commands_removed: cmd_result.deleted_count,
+            transitions_removed: trans_result.deleted_count,
+        })
+    }
+
     async fn get_transitions(
         &self,
         repo: &str,
@@ -679,6 +743,22 @@ impl HistoryStore for MongoDbStore {
             set.insert((command, timestamp.to_rfc3339()));
         }
 
+        Ok(set)
+    }
+
+    async fn get_all_command_keys(&self) -> Result<HashSet<(String, String)>, StorageError> {
+        use futures_util::StreamExt;
+        let mut cursor = self.commands.find(doc! {}).await.map_err(map_db_err)?;
+        let mut set = HashSet::new();
+        while let Some(doc_result) = cursor.next().await {
+            let doc = doc_result.map_err(map_db_err)?;
+            let command = doc.get_str("command").map_err(map_db_err)?.to_string();
+            let bson_ts = doc.get_datetime("timestamp").map_err(map_db_err)?;
+            let millis = bson_ts.timestamp_millis();
+            let timestamp = DateTime::<Utc>::from_timestamp_millis(millis)
+                .ok_or_else(|| StorageError::Database(format!("invalid timestamp millis: {millis}")))?;
+            set.insert((command, timestamp.to_rfc3339()));
+        }
         Ok(set)
     }
 

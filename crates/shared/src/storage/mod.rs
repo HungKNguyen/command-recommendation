@@ -14,6 +14,14 @@ pub enum StorageError {
     Connection(String),
 }
 
+/// Result of a delete-command-by-text operation across the commands and
+/// transitions tables. Counts deleted rows for each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    pub commands_removed: u64,
+    pub transitions_removed: u64,
+}
+
 /// Transition record representing a from_command -> to_command pair with a count.
 /// Scoped to a `(repo, cwd)` pair for directory-specific workflow patterns.
 #[derive(Debug, Clone)]
@@ -53,6 +61,30 @@ pub trait HistoryStore: Send + Sync {
         to_command: &str,
     ) -> Result<(), StorageError>;
 
+    /// Bulk-record `count` occurrences of a single (from -> to) transition in a single
+    /// upsert. Used by data migration paths where the source already has aggregated counts.
+    /// Default implementation falls back to N calls to `record_transition`.
+    async fn record_transition_bulk(
+        &self,
+        repo: &str,
+        cwd: &str,
+        from_command: &str,
+        to_command: &str,
+        count: u64,
+    ) -> Result<(), StorageError> {
+        for _ in 0..count {
+            self.record_transition(repo, cwd, from_command, to_command).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete every command row whose text matches exactly, and every transition row
+    /// that references the command as either endpoint. Returns the deleted counts.
+    async fn delete_command_by_text(
+        &self,
+        command: &str,
+    ) -> Result<DeleteOutcome, StorageError>;
+
     /// Get all known transitions from a given command in a repo (across all cwds).
     /// Returns transitions from all cwds so the scorer can blend cwd-specific
     /// and repo-level probabilities.
@@ -75,6 +107,13 @@ pub trait HistoryStore: Send + Sync {
     /// Get (command_text, timestamp_rfc3339) pairs for previously imported commands.
     /// Imported commands are identified by having an empty cwd field.
     async fn get_imported_commands(&self) -> Result<HashSet<(String, String)>, StorageError>;
+
+    /// Get (command_text, timestamp_rfc3339) pairs for every stored command, used
+    /// by SQLite-source migration to dedup against any prior import. Default impl
+    /// falls back to `get_imported_commands()` for backends that don't override.
+    async fn get_all_command_keys(&self) -> Result<HashSet<(String, String)>, StorageError> {
+        self.get_imported_commands().await
+    }
 
     /// Prune old commands based on retention policy.
     /// - `max_commands`: keep at most this many (0 = unlimited)
