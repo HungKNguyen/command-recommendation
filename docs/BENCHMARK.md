@@ -159,46 +159,46 @@ Each benchmark gets a page with:
 The tables below are produced by `cargo run --release --bin update_bench_docs` from the latest `target/criterion/` data on the machine that ran the benches. Your numbers will vary.
 
 <!-- BENCHMARK_RESULTS_START -->
-_Last updated: 2026-05-24 02:48 UTC · macos aarch64_
+_Last updated: 2026-05-24 06:42 UTC · macos aarch64_
 
 **Search latency (retrieval + scoring):**
 
 | Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k | Mongo pipeline 5k |
 | ------------------------- | --------- | ---------- | ---------- | ---------- | ----------------- |
-| Single word (`cargo`)     | 154us | 883us | 4.5ms | 3.3ms | 5.4ms |
-| Multi word (`git commit`) | 79us | 340us | 1.6ms | 4.4ms | 5.4ms |
-| Empty query               | 90us | 407us | 1.8ms | 5.2ms | 5.2ms |
-| No-match query            | 23us | 22us | 23us | 115us | 413us |
+| Single word (`cargo`)     | 130us | 876us | 4.5ms | 4.1ms | 5.7ms |
+| Multi word (`git commit`) | 75us | 340us | 1.6ms | 4.0ms | 5.5ms |
+| Empty query               | 90us | 405us | 1.8ms | 5.0ms | 5.4ms |
+| No-match query            | 24us | 23us | 23us | 108us | 406us |
 
 **Write operations:**
 
 | Operation         | SQLite | MongoDB |
 | ----------------- | ------ | ------- |
-| Save command      | 26us | 66us |
-| Record transition | 11us | 75us |
+| Save command      | 22us | 65us |
+| Record transition | 13us | 79us |
 
 **Scoring engine (pure CPU, no DB):**
 
 | Candidates | Time |
 | ---------- | ---- |
-| 10         | 16us |
-| 200        | 283us |
-| 1000       | 1.5ms |
+| 10         | 13us |
+| 200        | 272us |
+| 1000       | 1.3ms |
 
 **Pipeline vs Rust scoring (MongoDB 5k, same query):**
 
 | Path                                 | Time |
 | ------------------------------------ | ---- |
-| MongoDB pipeline (all scoring in DB) | 5.7ms |
-| MongoDB retrieval + Rust scoring     | 4.4ms |
+| MongoDB pipeline (all scoring in DB) | 5.3ms |
+| MongoDB retrieval + Rust scoring     | 3.8ms |
 
 **Embedding inference (+ `accelerate` on macOS):**
 
 | Query length                              | Time |
 | ----------------------------------------- | ---- |
-| Short (`cargo`)                           | 2.6ms |
-| Medium (`git commit -m 'fix'`)            | 4.9ms |
-| Long (`docker compose ... up -d --build`) | 6.3ms |
+| Short (`cargo`)                           | 2.7ms |
+| Medium (`git commit -m 'fix'`)            | 5.5ms |
+| Long (`docker compose ... up -d --build`) | 6.7ms |
 <!-- BENCHMARK_RESULTS_END -->
 
 All search paths complete well under 10ms at typical data sizes. The 100ms ghost-text debounce provides ample headroom. Embedding model inference (~3-6ms) is the largest single cost when enabled.
