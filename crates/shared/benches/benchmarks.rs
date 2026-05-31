@@ -498,11 +498,14 @@ fn bench_mongodb(c: &mut Criterion) {
     });
 
     // --- Read benchmarks (fixed 5000-doc collection) ---
+    // MongoDB scores in-database via recommend() (the aggregation pipeline);
+    // text queries require mongot ($search), the empty query does not.
     {
         let mut group = c.benchmark_group("mongodb");
         group.measurement_time(Duration::from_secs(10));
         group.sample_size(30);
 
+        let weights = ScoringWeights::default();
         let queries = [
             ("single_word", "cargo"),
             ("multi_word", "git commit"),
@@ -511,30 +514,19 @@ fn bench_mongodb(c: &mut Criterion) {
         ];
         for (query_name, query_text) in &queries {
             let query = make_query(query_text);
-            group.bench_function(format!("search/q={query_name}/5000"), |b| {
+            group.bench_function(format!("recommend/q={query_name}/5000"), |b| {
                 b.iter(|| {
-                    rt.block_on(read_store.search_commands(black_box(&query))).unwrap()
+                    rt.block_on(read_store.recommend(black_box(&query), black_box(&weights)))
+                        .unwrap()
                 });
             });
         }
 
         let query = make_query("");
-        group.bench_function("search/empty_query/5000", |b| {
+        group.bench_function("recommend/empty_query/5000", |b| {
             b.iter(|| {
-                rt.block_on(read_store.search_commands(black_box(&query))).unwrap()
-            });
-        });
-
-        let query = make_query("cargo");
-        let ctx = scoring_context("cargo");
-        group.bench_function("search_and_score/5000", |b| {
-            b.iter(|| {
-                let candidates = rt
-                    .block_on(read_store.search_commands(black_box(&query)))
-                    .unwrap();
-                let mut results = score_candidates(candidates, black_box(&ctx));
-                results.truncate(query.limit);
-                results
+                rt.block_on(read_store.recommend(black_box(&query), black_box(&weights)))
+                    .unwrap()
             });
         });
 
@@ -581,15 +573,6 @@ fn bench_mongodb(c: &mut Criterion) {
 // MongoDB pipeline scoring benchmarks (gated behind feature flag + env var)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(feature = "mongo-pipeline"))]
-fn bench_mongo_pipeline(c: &mut Criterion) {
-    let _ = c;
-    eprintln!(
-        "Skipping MongoDB pipeline benchmarks. Build with --features mongo-pipeline and set BENCH_MONGODB to enable."
-    );
-}
-
-#[cfg(feature = "mongo-pipeline")]
 fn bench_mongo_pipeline(c: &mut Criterion) {
     use command_rec_shared::{MongoDbStore, PipelineContext};
 
@@ -608,11 +591,27 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     group.sample_size(30);
 
+    // Embedder for the hybrid vector branch — only with the neural-embeddings
+    // feature. Without it, seeded docs carry no embedding and the pipeline runs
+    // $search-only (still a real benchmark, just no $vectorSearch union).
+    #[allow(unused_mut, unused_assignments)]
+    let mut embedder: Option<std::sync::Arc<dyn command_rec_shared::Embedder>> = None;
+    #[cfg(feature = "neural-embeddings")]
+    {
+        embedder = Some(std::sync::Arc::new(
+            command_rec_shared::SentenceEmbedder::new()
+                .expect("load embedder for pipeline benchmarks"),
+        ));
+        eprintln!("Embedder loaded — benchmarking the full hybrid ($search + $vectorSearch) pipeline.");
+    }
+    #[cfg(not(feature = "neural-embeddings"))]
+    eprintln!("No embedder (build with --features neural-embeddings for the vector branch) — $search-only.");
+
     let db_name: &str = &unique_db_name("bench_pipeline");
     let store = rt.block_on(async {
         let client = mongodb::Client::with_uri_str(&conn_string).await.unwrap();
         client.database(db_name).drop().await.ok();
-        MongoDbStore::connect(&conn_string, db_name, None)
+        MongoDbStore::connect(&conn_string, db_name, embedder.clone())
             .await
             .expect("Failed to connect to MongoDB for pipeline benchmarks")
     });
@@ -644,6 +643,65 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
     }
 
     let weights = ScoringWeights::default();
+
+    // Create the Search indexes on this throwaway DB (requires mongot), then wait
+    // until mongot has indexed the seeded docs so $search/$vectorSearch return hits.
+    rt.block_on(async {
+        use mongodb::bson::doc;
+        let db = mongodb::Client::with_uri_str(&conn_string)
+            .await
+            .unwrap()
+            .database(db_name);
+        let res = db
+            .run_command(doc! {
+                "createSearchIndexes": "commands",
+                "indexes": [
+                    { "name": "command_search", "type": "search",
+                      "definition": { "mappings": { "dynamic": false,
+                          "fields": { "command": { "type": "string" } } } } },
+                    { "name": "embedding_index", "type": "vectorSearch",
+                      "definition": { "fields": [ { "type": "vector", "path": "embedding",
+                          "numDimensions": 384, "similarity": "cosine" } ] } },
+                ]
+            })
+            .await;
+        if let Err(e) = res {
+            eprintln!("createSearchIndexes failed (is mongot running on this deployment?): {e}");
+        }
+    });
+
+    eprintln!("Waiting for mongot to index the seeded documents...");
+    {
+        let probe = PipelineContext {
+            query: "cargo".to_string(),
+            current_repo: Some("my-project".to_string()),
+            current_cwd: "/home/user/projects/my-project".to_string(),
+            previous_command: None,
+            now: Utc::now(),
+            weights: weights.clone(),
+            limit: 10,
+            candidate_pool_size: 200,
+        };
+        let mut ready = false;
+        for i in 0..120 {
+            if rt
+                .block_on(store.pipeline_search(&probe))
+                .map(|r| !r.is_empty())
+                .unwrap_or(false)
+            {
+                ready = true;
+                eprintln!("Search index ready after ~{i}s.");
+                break;
+            }
+            if i % 10 == 0 {
+                eprintln!("  …still indexing ({i}s)");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if !ready {
+            eprintln!("WARNING: search index not ready after 120s; text_query results may be empty.");
+        }
+    }
 
     // --- Pipeline search: text queries ---
     let queries = [
@@ -692,15 +750,10 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
         });
     }
 
-    // --- Pipeline vs Rust scoring comparison ---
-    // Same query, both paths — shows the latency difference
+    // --- Pipeline text-query latency (hybrid $search + $vectorSearch) ---
     {
-        let query_text = "cargo";
-        let query = make_query(query_text);
-        let scoring_ctx = scoring_context(query_text);
-
         let pipeline_ctx = PipelineContext {
-            query: query_text.to_string(),
+            query: "cargo".to_string(),
             current_repo: Some("my-project".to_string()),
             current_cwd: "/home/user/projects/my-project/src".to_string(),
             previous_command: Some("git add .".to_string()),
@@ -710,20 +763,9 @@ fn bench_mongo_pipeline(c: &mut Criterion) {
             candidate_pool_size: 200,
         };
 
-        group.bench_function("vs_rust/pipeline/5000", |b| {
+        group.bench_function("text_query/cargo/5000", |b| {
             b.iter(|| {
                 rt.block_on(store.pipeline_search(black_box(&pipeline_ctx))).unwrap()
-            });
-        });
-
-        group.bench_function("vs_rust/rust_scoring/5000", |b| {
-            b.iter(|| {
-                let candidates = rt
-                    .block_on(store.search_commands(black_box(&query)))
-                    .unwrap();
-                let mut results = score_candidates(candidates, black_box(&scoring_ctx));
-                results.truncate(10);
-                results
             });
         });
     }

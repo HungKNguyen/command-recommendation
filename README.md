@@ -287,36 +287,61 @@ Zero-setup, fully offline. Stores everything in a single file. Supports:
 
 ### MongoDB
 
-Everything SQLite offers, with MongoDB as the storage engine. Supports:
+The MongoDB backend scores **entirely inside the database** via a single
+aggregation pipeline (no Rust re-rank): hybrid retrieval (`$search` +
+`$unionWith($vectorSearch)`) followed by the weighted signals and a **3-level**
+Markov blend (cwd → repo → global). This requires the **mongot** Search
+component — public preview in MongoDB Community **8.2+**, Linux-only, but runs
+anywhere via Docker.
 
-- Text search via MongoDB text indexes
-- All the same heuristic scoring signals
-- `$vectorSearch` for semantic similarity (with `neural-embeddings` feature, requires MongoDB 8.2+)
+- `$search` full-text retrieval + `$vectorSearch` semantic retrieval (hybrid; the
+  vector branch is added only when `neural-embeddings` is enabled)
+- All scoring signals computed in-pipeline; SQLite, by contrast, retrieves and
+  ranks in Rust
+- Needs two Search indexes on `commands`: `command_search` (text) and
+  `embedding_index` (vector, 384-dim cosine)
+
+#### Local MongoDB + Search via Docker (recommended)
+
+The repo ships a one-command stack (MongoDB 8.2 Community + mongot) that also
+creates both Search indexes:
 
 ```bash
-# Install and start MongoDB
-brew install mongodb-community
-brew services start mongodb-community
+docker compose -f docker/docker-compose.yml up -d
 ```
 
-When using MongoDB with `neural-embeddings`, create a vector search index on the `embedding` field:
+```toml
+backend = "mongodb"
+mongodb_connection_string = "mongodb://localhost:27017/?directConnection=true"
+```
+
+This works for real shell usage on macOS via Docker Desktop — `$search`,
+`$vectorSearch`, and embeddings all run through the published port (verified
+end-to-end). `directConnection=true` is required so the host skips replica-set
+discovery (the member is advertised under its in-container name).
+
+> **One gotcha — port 27017:** if a native MongoDB is already running on
+> `127.0.0.1:27017` (e.g. `brew services start mongodb-community`), `localhost`
+> connections hit *that* server (which has no Search) and you'll see
+> `31082 SearchNotEnabled` against an apparently empty DB. Stop it
+> (`brew services stop mongodb-community`) or publish the stack on another port.
+> See [`docker/README.md`](docker/README.md) for details and teardown.
+
+#### Manual setup (your own MongoDB 8.2+ with Search)
 
 ```bash
 mongosh command_rec --eval '
-  db.commands.createSearchIndex({
-    name: "embedding_index",
-    type: "vectorSearch",
-    definition: {
-      fields: [{
-        type: "vector",
-        path: "embedding",
-        numDimensions: 384,
-        similarity: "cosine"
-      }]
-    }
-  })
+  db.createCollection("commands");
+  db.commands.createSearchIndex("command_search",
+    { mappings: { dynamic: false, fields: { command: { type: "string" } } } });
+  db.commands.createSearchIndex("embedding_index", "vectorSearch",
+    { fields: [ { type: "vector", path: "embedding", numDimensions: 384, similarity: "cosine" } ] });
 '
 ```
+
+> `$search`/`$vectorSearch` require the `mongot` binary (Community 8.2+ Search,
+> public preview, Linux/Docker). A plain `mongod` without Search cannot serve the
+> MongoDB backend.
 
 ## Neural Embeddings Feature
 
@@ -331,19 +356,22 @@ Build with `--features neural-embeddings` to enable semantic search on both back
 
 Without this feature, the daemon uses text search + heuristic scoring only (no embedding computation, no model download).
 
-## MongoDB Pipeline Scoring Feature
+## MongoDB Scoring (aggregation pipeline)
 
-Build with `--features mongo-pipeline` to enable MongoDB aggregation pipeline scoring:
+There is **no separate scoring feature flag**. The two backends are distinct:
 
-```bash
-cargo build --release --features mongo-pipeline
-# Or combine with embeddings:
-cargo build --release --features neural-embeddings,mongo-pipeline
-```
+- **SQLite → Rust scoring**: retrieve candidates (FTS5 + optional sqlite-vec),
+  then rank in Rust (`score_candidates`).
+- **MongoDB → aggregation pipeline**: retrieve **and** score inside one pipeline.
+  Repo match, cwd match, frequency (normalized via `$setWindowFields`), fuzzy
+  text match (`$split`/`$filter`/`$indexOfCP`), a 3-level Markov blend (`$lookup`
+  to the transitions collection, cwd → repo → global), and embedding similarity
+  (`$vectorSearch`, with `neural-embeddings`) are summed into `relevance`, then
+  multiplied by `recency_factor = max(floor, $exp(...))` for the final score.
 
-This moves all scoring into a single MongoDB aggregation pipeline — repo match, cwd match, frequency (normalized via `$setWindowFields`), fuzzy text match (word-prefix overlap via `$split`/`$filter`/`$indexOfCP`), Markov chain prediction (`$lookup` to transitions collection), and embedding similarity (`$vectorSearch`) are summed into `relevance`, then multiplied by `recency_factor = max(floor, $exp(...))` for the final total.
-
-The debug server (`command-rec demo`) shows a toggle between Rust scoring and MongoDB pipeline scoring when this feature is enabled with a MongoDB backend, allowing side-by-side comparison.
+See [`docs/mongodb-architecture.md`](docs/mongodb-architecture.md) for the full
+pipeline. The debug server (`command-rec demo`) renders the live MongoDB pipeline
+for the MongoDB backend, and the Rust scoring breakdown for SQLite.
 
 ## Interaction Modes
 
@@ -383,7 +411,7 @@ Open `http://localhost:3000` to get:
 - **DB query inspector** — see the actual FTS5 SQL or MongoDB pipeline sent to the database
 - **Raw candidates** — inspect pre-scoring results from the database
 
-When built with `--features mongo-pipeline` and using the MongoDB backend, a toggle appears to switch between Rust scoring and MongoDB aggregation pipeline scoring — all 7 signals computed inside a single MongoDB pipeline.
+With the MongoDB backend, the demo renders the live aggregation pipeline (six weighted signals + recency multiplier, hybrid `$search` + `$vectorSearch`) that produced the results; with SQLite it shows the Rust scoring breakdown.
 
 ## Development
 

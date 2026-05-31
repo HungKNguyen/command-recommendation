@@ -22,10 +22,13 @@ struct AppState {
     /// Live, mutable per-mode weights. Seeded from config at startup; rescore mutates these
     /// so subsequent searches reflect UI slider state.
     live_weights: Mutex<LiveWeights>,
-    /// Cached candidates from the last search (for instant re-scoring).
+    /// Cached candidates from the last SQLite search (for instant re-scoring).
     last_candidates: Mutex<Option<CachedSearch>>,
-    /// Separate reference to MongoDB store for pipeline scoring (only set when backend is MongoDB).
-    #[cfg(feature = "mongo-pipeline")]
+    /// Typed SQLite store for the Rust-scored `/api/search` + `/api/rescore`
+    /// path (search_commands_debug + score_candidates). Set for the SQLite backend.
+    sqlite_store: Option<Arc<SqliteStore>>,
+    /// Typed MongoDB store for the in-database pipeline path
+    /// (`/api/search-pipeline`). Set for the MongoDB backend.
     mongo_store: Option<Arc<MongoDbStore>>,
 }
 
@@ -251,6 +254,10 @@ async fn handle_search(
 ) -> Result<Json<SearchResponse>, StatusCode> {
     let start = Instant::now();
 
+    // `/api/search` is the SQLite (Rust-scored) path. MongoDB uses
+    // `/api/search-pipeline`. Requires the typed SQLite store.
+    let sqlite = state.sqlite_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+
     let cwd = params.cwd.clone().unwrap_or_default();
     let repo = params.repo.clone();
 
@@ -274,8 +281,7 @@ async fn handle_search(
         markov_candidates: Vec::new(),
     };
 
-    let (candidates, debug_info) = state
-        .store
+    let (candidates, debug_info) = sqlite
         .search_commands_debug(&query)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -421,12 +427,7 @@ async fn handle_status(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let pipeline_available = {
-        #[cfg(feature = "mongo-pipeline")]
-        { state.mongo_store.is_some() }
-        #[cfg(not(feature = "mongo-pipeline"))]
-        { false }
-    };
+    let pipeline_available = state.mongo_store.is_some();
 
     let cwd = detect_current_cwd();
     let repo = if cwd.is_empty() { None } else { detect_current_repo(&cwd) };
@@ -440,7 +441,6 @@ async fn handle_status(
     }))
 }
 
-#[cfg(feature = "mongo-pipeline")]
 #[derive(Serialize)]
 struct PipelineSearchResponse {
     scored_results: Vec<ScoredResult>,
@@ -449,7 +449,6 @@ struct PipelineSearchResponse {
     timing_ms: f64,
 }
 
-#[cfg(feature = "mongo-pipeline")]
 async fn handle_pipeline_search(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
@@ -522,52 +521,45 @@ pub fn run(config: Config, port: u16) {
         .expect("Failed to create tokio runtime");
 
     rt.block_on(async move {
+        // Build the embedder once (with neural-embeddings); shared by whichever
+        // backend is active so embeddings are written and queries can be embedded.
+        #[allow(unused_mut)]
+        let mut embedder_opt: Option<Arc<dyn command_rec_shared::Embedder>> = None;
+        #[cfg(feature = "neural-embeddings")]
+        {
+            use command_rec_shared::{Embedder, SentenceEmbedder};
+            match SentenceEmbedder::new() {
+                Ok(e) => embedder_opt = Some(Arc::new(e) as Arc<dyn Embedder>),
+                Err(e) => eprintln!("Warning: could not load embedder: {e}"),
+            }
+        }
+
+        // Build the active backend once and keep a typed handle: SQLite drives the
+        // Rust-scored `/api/search`+`/api/rescore`; MongoDB drives `/api/search-pipeline`.
+        let mut sqlite_store: Option<Arc<SqliteStore>> = None;
+        let mut mongo_store: Option<Arc<MongoDbStore>> = None;
         let store: Arc<dyn HistoryStore> = match config.backend {
             BackendChoice::Sqlite => {
-                #[allow(unused_mut)]
-                let mut embedder_opt: Option<Arc<dyn command_rec_shared::Embedder>> = None;
-                #[cfg(feature = "neural-embeddings")]
-                {
-                    use command_rec_shared::{Embedder, SentenceEmbedder};
-                    match SentenceEmbedder::new() {
-                        Ok(e) => embedder_opt = Some(Arc::new(e) as Arc<dyn Embedder>),
-                        Err(e) => {
-                            eprintln!("Warning: could not load embedder: {e}");
-                        }
-                    }
-                }
-                Arc::new(
+                let s = Arc::new(
                     SqliteStore::open(&config.sqlite_db_path, embedder_opt)
                         .expect("Failed to open SQLite database"),
-                )
+                );
+                sqlite_store = Some(s.clone());
+                s
             }
             BackendChoice::Mongodb => {
                 let conn = config
                     .mongodb_connection_string
                     .as_deref()
                     .unwrap_or("mongodb://localhost:27017");
-                Arc::new(
-                    MongoDbStore::connect(conn, &config.mongodb_database_name, None)
+                let m = Arc::new(
+                    MongoDbStore::connect(conn, &config.mongodb_database_name, embedder_opt)
                         .await
                         .expect("Failed to connect to MongoDB"),
-                )
+                );
+                mongo_store = Some(m.clone());
+                m
             }
-        };
-
-        // Keep a typed reference to the MongoDB store for pipeline scoring.
-        #[cfg(feature = "mongo-pipeline")]
-        let mongo_store: Option<Arc<MongoDbStore>> = if matches!(config.backend, BackendChoice::Mongodb) {
-            let conn = config
-                .mongodb_connection_string
-                .as_deref()
-                .unwrap_or("mongodb://localhost:27017");
-            Some(Arc::new(
-                MongoDbStore::connect(conn, &config.mongodb_database_name, None)
-                    .await
-                    .expect("Failed to connect to MongoDB for pipeline"),
-            ))
-        } else {
-            None
         };
 
         let live_weights = LiveWeights {
@@ -581,22 +573,17 @@ pub fn run(config: Config, port: u16) {
             config,
             live_weights: Mutex::new(live_weights),
             last_candidates: Mutex::new(None),
-            #[cfg(feature = "mongo-pipeline")]
+            sqlite_store,
             mongo_store,
         });
 
-        let app = {
-            let r = Router::new()
-                .route("/", get(handle_index))
-                .route("/api/search", get(handle_search))
-                .route("/api/rescore", get(handle_rescore))
-                .route("/api/status", get(handle_status));
-
-            #[cfg(feature = "mongo-pipeline")]
-            let r = r.route("/api/search-pipeline", get(handle_pipeline_search));
-
-            r.with_state(state)
-        };
+        let app = Router::new()
+            .route("/", get(handle_index))
+            .route("/api/search", get(handle_search))
+            .route("/api/rescore", get(handle_rescore))
+            .route("/api/status", get(handle_status))
+            .route("/api/search-pipeline", get(handle_pipeline_search))
+            .with_state(state);
 
         let addr = format!("127.0.0.1:{port}");
         println!("Debug server running at http://localhost:{port}");

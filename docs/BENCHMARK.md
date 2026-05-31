@@ -20,8 +20,8 @@ BENCH_MONGODB=mongodb://localhost:27017 cargo bench --bench benchmarks
 # Both
 BENCH_MONGODB=mongodb://localhost:27017 cargo bench --bench benchmarks --features neural-embeddings,accelerate
 
-# MongoDB pipeline scoring (pipeline vs Rust comparison)
-BENCH_MONGODB=mongodb://localhost:27017 cargo bench --bench benchmarks --features mongo-pipeline -- 'mongo_pipeline'
+# MongoDB in-database aggregation pipeline latency
+BENCH_MONGODB=mongodb://localhost:27017 cargo bench --bench benchmarks -- 'mongo_pipeline'
 
 # Run a specific benchmark group
 cargo bench --bench benchmarks -- 'score_candidates'
@@ -46,20 +46,20 @@ HTML reports are generated in `target/criterion/`. Open `target/criterion/report
 
 ## What's benchmarked
 
-| Group                         | What it measures                                                                        | DB required                                      |
-| ----------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `score_candidates`            | Scoring engine at 10–1000 candidates (pure CPU, no DB)                                  | No                                               |
-| `fuzzy_match_score`           | Per-call fuzzy text matching                                                            | No                                               |
-| `save_command`                | SQLite insert + FTS5 trigger                                                            | No (in-memory)                                   |
-| `fts5_search`                 | FTS5 search at 1k/10k/50k rows × 6 query types                                          | No (in-memory)                                   |
-| `empty_query`                 | Recent commands path (search overlay on open) at 1k/10k/50k rows                        | No (in-memory)                                   |
-| `search_and_score`            | Full pipeline: FTS5 retrieval + scoring at 1k/10k/50k rows                              | No (in-memory)                                   |
-| `record_transition`           | Markov transition upsert                                                                | No (in-memory)                                   |
-| `embedding_inference`         | Model inference latency by query length                                                 | No (needs `neural-embeddings` feature)           |
-| `save_command_with_embedding` | Insert with embedding computation                                                       | No (needs `neural-embeddings` feature)           |
-| `hybrid_search`               | FTS5 + sqlite-vec vector search at 500/2k rows                                          | No (needs `neural-embeddings` feature)           |
-| `mongodb`                     | All operations against MongoDB                                                          | Yes (`BENCH_MONGODB` env var)                    |
-| `mongo_pipeline`              | MongoDB aggregation pipeline scoring (all 7 signals in DB), pipeline vs Rust comparison | Yes (`BENCH_MONGODB` + `mongo-pipeline` feature) |
+| Group                         | What it measures                                                                          | DB required                            |
+| ----------------------------- | ----------------------------------------------------------------------------------------- | -------------------------------------- |
+| `score_candidates`            | Scoring engine at 10–1000 candidates (pure CPU, no DB)                                    | No                                     |
+| `fuzzy_match_score`           | Per-call fuzzy text matching                                                              | No                                     |
+| `save_command`                | SQLite insert + FTS5 trigger                                                              | No (in-memory)                         |
+| `fts5_search`                 | FTS5 search at 1k/10k/50k rows × 6 query types                                            | No (in-memory)                         |
+| `empty_query`                 | Recent commands path (search overlay on open) at 1k/10k/50k rows                          | No (in-memory)                         |
+| `search_and_score`            | Full pipeline: FTS5 retrieval + scoring at 1k/10k/50k rows                                | No (in-memory)                         |
+| `record_transition`           | Markov transition upsert                                                                  | No (in-memory)                         |
+| `embedding_inference`         | Model inference latency by query length                                                   | No (needs `neural-embeddings` feature) |
+| `save_command_with_embedding` | Insert with embedding computation                                                         | No (needs `neural-embeddings` feature) |
+| `hybrid_search`               | FTS5 + sqlite-vec vector search at 500/2k rows                                            | No (needs `neural-embeddings` feature) |
+| `mongodb`                     | All operations against MongoDB                                                            | Yes (`BENCH_MONGODB` env var)          |
+| `mongo_pipeline`              | MongoDB in-database scoring latency (hybrid `$search` + `$vectorSearch` + 3-level Markov) | Yes (`BENCH_MONGODB`)                  |
 
 ## Query types in search benchmarks
 
@@ -159,46 +159,43 @@ Each benchmark gets a page with:
 The tables below are produced by `cargo run --release --bin update_bench_docs` from the latest `target/criterion/` data on the machine that ran the benches. Your numbers will vary.
 
 <!-- BENCHMARK_RESULTS_START -->
-_Last updated: 2026-05-24 06:42 UTC · macos aarch64_
+
+_Last updated: 2026-05-31 07:45 UTC · macos aarch64_
 
 **Search latency (retrieval + scoring):**
 
-| Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k | Mongo pipeline 5k |
-| ------------------------- | --------- | ---------- | ---------- | ---------- | ----------------- |
-| Single word (`cargo`)     | 130us | 876us | 4.5ms | 4.1ms | 5.7ms |
-| Multi word (`git commit`) | 75us | 340us | 1.6ms | 4.0ms | 5.5ms |
-| Empty query               | 90us | 405us | 1.8ms | 5.0ms | 5.4ms |
-| No-match query            | 24us | 23us | 23us | 108us | 406us |
+SQLite scores in Rust; MongoDB scores in the in-database aggregation pipeline (`$search` + `$vectorSearch` + 3-level Markov, via `mongot`).
+
+| Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k (pipeline) |
+| ------------------------- | --------- | ---------- | ---------- | --------------------- |
+| Single word (`cargo`)     | 130us     | 876us      | 4.5ms      | 37ms                  |
+| Multi word (`git commit`) | 75us      | 340us      | 1.6ms      | 43ms                  |
+| Empty query               | 90us      | 405us      | 1.8ms      | 4.6ms                 |
+| No-match query            | 24us      | 23us       | 23us       | 17ms                  |
 
 **Write operations:**
 
 | Operation         | SQLite | MongoDB |
 | ----------------- | ------ | ------- |
-| Save command      | 22us | 65us |
-| Record transition | 13us | 79us |
+| Save command      | 22us   | 65us    |
+| Record transition | 13us   | 79us    |
 
 **Scoring engine (pure CPU, no DB):**
 
-| Candidates | Time |
-| ---------- | ---- |
-| 10         | 13us |
+| Candidates | Time  |
+| ---------- | ----- |
+| 10         | 13us  |
 | 200        | 272us |
 | 1000       | 1.3ms |
 
-**Pipeline vs Rust scoring (MongoDB 5k, same query):**
-
-| Path                                 | Time |
-| ------------------------------------ | ---- |
-| MongoDB pipeline (all scoring in DB) | 5.3ms |
-| MongoDB retrieval + Rust scoring     | 3.8ms |
-
 **Embedding inference (+ `accelerate` on macOS):**
 
-| Query length                              | Time |
-| ----------------------------------------- | ---- |
+| Query length                              | Time  |
+| ----------------------------------------- | ----- |
 | Short (`cargo`)                           | 2.7ms |
 | Medium (`git commit -m 'fix'`)            | 5.5ms |
 | Long (`docker compose ... up -d --build`) | 6.7ms |
+
 <!-- BENCHMARK_RESULTS_END -->
 
 All search paths complete well under 10ms at typical data sizes. The 100ms ghost-text debounce provides ample headroom. Embedding model inference (~3-6ms) is the largest single cost when enabled.

@@ -1,6 +1,8 @@
-//! MongoDB Aggregation Pipeline Scoring — all 7 signals computed inside MongoDB.
-//!
-//! Gated behind `#[cfg(feature = "mongo-pipeline")]`.
+//! MongoDB Aggregation Pipeline Scoring — the canonical scoring path for the
+//! MongoDB backend. All six weighted signals plus the recency multiplier are
+//! computed inside a single aggregation: hybrid retrieval (`$search` +
+//! `$unionWith($vectorSearch)`) followed by the shared scoring stages. Requires
+//! `mongot` (MongoDB Community 8.2+ Search / Atlas).
 
 use std::collections::HashMap;
 
@@ -10,6 +12,11 @@ use mongodb::bson::{doc, Bson, Document};
 use crate::config::ScoringWeights;
 use crate::storage::mongodb::{map_db_err, MongoDbStore};
 use crate::storage::StorageError;
+
+/// Name of the Atlas-style full-text search index on `commands.command`.
+const SEARCH_INDEX: &str = "command_search";
+/// Name of the vector search index on `commands.embedding`.
+const VECTOR_INDEX: &str = "embedding_index";
 
 /// Context needed to build and execute the scoring pipeline.
 #[derive(Debug, Clone)]
@@ -38,7 +45,7 @@ pub struct PipelineScoredResult {
 /// Build the common scoring stages that are appended after retrieval + grouping.
 /// Assumes the documents at this point have fields:
 ///   command, cwd, repo, timestamp, exit_code, session_id, frequency
-fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> Vec<Document> {
+fn build_scoring_stages(ctx: &PipelineContext) -> Vec<Document> {
     let w = &ctx.weights;
     let now_ms = ctx.now.timestamp_millis();
     // Use a large effective half-life when decay is disabled (half_life = 0) so
@@ -174,88 +181,130 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
 
     stages.push(doc! { "$addFields": add_fields });
 
-    // -- Markov: $lookup to transitions with Bayesian cwd blending --
-    // Formula: α * (c/C) + (1-α) * (r/R) where α = C/R
-    // R = repo_total, C = cwd_total, r = repo_count for candidate, c = cwd_count for candidate
+    // -- Markov: 3-level Bayesian blend (cwd → repo → global) computed in-pipeline,
+    //    mirroring `scoring::markov_blend_score`. A single $lookup pulls EVERY
+    //    transition for `from_command` across all repos (global ⊇ repo ⊇ cwd);
+    //    the three levels are derived by filtering that array, with exclusive
+    //    priors (repo-excl-cwd, global-excl-repo).
     if let Some(ref prev_cmd) = ctx.previous_command {
         let repo_str = ctx.current_repo.as_deref().unwrap_or("");
-        let current_cwd = &ctx.current_cwd;
+        let current_cwd = ctx.current_cwd.as_str();
 
-        // Lookup ALL transitions for (repo, from_command) — not filtered by to_command or cwd
+        // Pull all transitions for this from_command — every repo and cwd.
+        // Matching `from_command` alone uses the { from_command: 1 } index.
         stages.push(doc! {
             "$lookup": {
                 "from": "transitions",
-                "let": { "cmd": "$command" },
                 "pipeline": [
-                    { "$match": { "$expr": { "$and": [
-                        { "$eq": ["$repo", repo_str] },
-                        { "$eq": ["$from_command", prev_cmd.as_str()] }
-                    ] } } }
+                    { "$match": { "from_command": prev_cmd.as_str() } }
                 ],
-                "as": "all_transitions"
+                "as": "txns"
             }
         });
 
-        // Compute blended markov score using Bayesian shrinkage
+        // Six base sums over the looked-up array.
+        let sum_repo_total = doc! { "$sum": { "$map": {
+            "input": { "$filter": { "input": "$txns", "as": "t",
+                "cond": { "$eq": ["$$t.repo", repo_str] } } },
+            "as": "t", "in": "$$t.count"
+        } } };
+        let sum_cwd_total = doc! { "$sum": { "$map": {
+            "input": { "$filter": { "input": "$txns", "as": "t", "cond": { "$and": [
+                { "$eq": ["$$t.repo", repo_str] },
+                { "$eq": ["$$t.cwd", current_cwd] }
+            ] } } },
+            "as": "t", "in": "$$t.count"
+        } } };
+        let sum_repo_count = doc! { "$sum": { "$map": {
+            "input": { "$filter": { "input": "$txns", "as": "t", "cond": { "$and": [
+                { "$eq": ["$$t.repo", repo_str] },
+                { "$eq": ["$$t.to_command", "$command"] }
+            ] } } },
+            "as": "t", "in": "$$t.count"
+        } } };
+        let sum_cwd_count = doc! { "$sum": { "$map": {
+            "input": { "$filter": { "input": "$txns", "as": "t", "cond": { "$and": [
+                { "$eq": ["$$t.repo", repo_str] },
+                { "$eq": ["$$t.cwd", current_cwd] },
+                { "$eq": ["$$t.to_command", "$command"] }
+            ] } } },
+            "as": "t", "in": "$$t.count"
+        } } };
+        let sum_global_total = doc! { "$sum": "$txns.count" };
+        let sum_global_count = doc! { "$sum": { "$map": {
+            "input": { "$filter": { "input": "$txns", "as": "t",
+                "cond": { "$eq": ["$$t.to_command", "$command"] } } },
+            "as": "t", "in": "$$t.count"
+        } } };
+
         stages.push(doc! {
             "$addFields": {
                 "markov": {
                     "$let": {
                         "vars": {
-                            // R = sum of all transition counts (all cwds, all to_commands)
-                            "repo_total": { "$sum": "$all_transitions.count" },
-                            // C = sum of transition counts from current cwd only
-                            "cwd_total": { "$sum": { "$map": {
-                                "input": { "$filter": {
-                                    "input": "$all_transitions", "as": "t",
-                                    "cond": { "$eq": ["$$t.cwd", current_cwd] }
-                                } },
-                                "as": "t", "in": "$$t.count"
-                            } } },
-                            // r = count to this candidate across all cwds
-                            "repo_count": { "$sum": { "$map": {
-                                "input": { "$filter": {
-                                    "input": "$all_transitions", "as": "t",
-                                    "cond": { "$eq": ["$$t.to_command", "$command"] }
-                                } },
-                                "as": "t", "in": "$$t.count"
-                            } } },
-                            // c = count to this candidate from current cwd
-                            "cwd_count": { "$sum": { "$map": {
-                                "input": { "$filter": {
-                                    "input": "$all_transitions", "as": "t",
-                                    "cond": { "$and": [
-                                        { "$eq": ["$$t.to_command", "$command"] },
-                                        { "$eq": ["$$t.cwd", current_cwd] }
-                                    ] }
-                                } },
-                                "as": "t", "in": "$$t.count"
-                            } } }
+                            "repo_total": sum_repo_total,
+                            "cwd_total": sum_cwd_total,
+                            "repo_count": sum_repo_count,
+                            "cwd_count": sum_cwd_count,
+                            "global_total": sum_global_total,
+                            "global_count": sum_global_count,
                         },
-                        "in": {
-                            "$cond": {
-                                "if": { "$eq": ["$$repo_total", 0] },
-                                "then": 0.0,
-                                "else": {
-                                    "$add": [
-                                        // alpha * cwd_prob
+                        // Level 1 intermediates (cwd → repo, prior = repo excl. cwd).
+                        "in": { "$let": {
+                            "vars": {
+                                "alpha_cwd": { "$cond": [
+                                    { "$gt": ["$$repo_total", 0] },
+                                    { "$divide": ["$$cwd_total", "$$repo_total"] },
+                                    0.0
+                                ] },
+                                "cwd_prob": { "$cond": [
+                                    { "$gt": ["$$cwd_total", 0] },
+                                    { "$divide": ["$$cwd_count", "$$cwd_total"] },
+                                    0.0
+                                ] },
+                                "repo_excl_total": { "$subtract": ["$$repo_total", "$$cwd_total"] },
+                                "repo_excl_count": { "$subtract": ["$$repo_count", "$$cwd_count"] },
+                            },
+                            "in": { "$let": {
+                                "vars": {
+                                    "blended_local": { "$add": [
+                                        { "$multiply": ["$$alpha_cwd", "$$cwd_prob"] },
                                         { "$multiply": [
-                                            { "$divide": ["$$cwd_total", "$$repo_total"] },
-                                            { "$cond": {
-                                                "if": { "$eq": ["$$cwd_total", 0] },
-                                                "then": 0.0,
-                                                "else": { "$divide": ["$$cwd_count", "$$cwd_total"] }
-                                            } }
-                                        ] },
-                                        // (1 - alpha) * repo_prob
-                                        { "$multiply": [
-                                            { "$subtract": [1.0, { "$divide": ["$$cwd_total", "$$repo_total"] }] },
-                                            { "$divide": ["$$repo_count", "$$repo_total"] }
+                                            { "$subtract": [1.0, "$$alpha_cwd"] },
+                                            { "$cond": [
+                                                { "$gt": ["$$repo_excl_total", 0] },
+                                                { "$divide": ["$$repo_excl_count", "$$repo_excl_total"] },
+                                                0.0
+                                            ] }
                                         ] }
-                                    ]
-                                }
-                            }
-                        }
+                                    ] }
+                                },
+                                // Level 2 (repo → global, prior = global excl. repo).
+                                // global_total == 0 also covers the all-zero case → 0.
+                                "in": { "$cond": {
+                                    "if": { "$eq": ["$$global_total", 0] },
+                                    "then": "$$blended_local",
+                                    "else": { "$let": {
+                                        "vars": {
+                                            "alpha_repo": { "$divide": ["$$repo_total", "$$global_total"] },
+                                            "global_excl_total": { "$subtract": ["$$global_total", "$$repo_total"] },
+                                            "global_excl_count": { "$subtract": ["$$global_count", "$$repo_count"] },
+                                        },
+                                        "in": { "$add": [
+                                            { "$multiply": ["$$alpha_repo", "$$blended_local"] },
+                                            { "$multiply": [
+                                                { "$subtract": [1.0, "$$alpha_repo"] },
+                                                { "$cond": [
+                                                    { "$gt": ["$$global_excl_total", 0] },
+                                                    { "$divide": ["$$global_excl_count", "$$global_excl_total"] },
+                                                    0.0
+                                                ] }
+                                            ] }
+                                        ] }
+                                    } }
+                                } }
+                            } }
+                        } }
                     }
                 }
             }
@@ -323,6 +372,49 @@ fn build_scoring_stages(ctx: &PipelineContext, _total_transition_count: i64) -> 
     stages
 }
 
+/// A `$unionWith` stage that seeds the candidate pool with the Markov successors
+/// of `prev_cmd`, hydrated from the `commands` collection into the standard
+/// candidate shape (`command, cwd, repo, timestamp, exit_code, session_id,
+/// frequency` — latest occurrence's metadata + full frequency count). This
+/// mirrors SQLite's `markov_candidates` seed-and-merge so a high-probability
+/// next command can surface even when text/recency retrieval would not have
+/// found it. The caller MUST follow this stage with a `$group` merge by command
+/// (so a successor already present in the pool isn't duplicated). Successors
+/// with no matching `commands` row are dropped by `$unwind`, matching SQLite's
+/// hydrate-by-text (only commands that actually exist are seeded).
+fn markov_seed_union(prev_cmd: &str) -> Document {
+    doc! {
+        "$unionWith": {
+            "coll": "transitions",
+            "pipeline": [
+                { "$match": { "from_command": prev_cmd } },
+                // Distinct successors, then hydrate each from the commands collection.
+                { "$group": { "_id": "$to_command" } },
+                { "$lookup": {
+                    "from": "commands",
+                    "localField": "_id",
+                    "foreignField": "command",
+                    "as": "cmd",
+                } },
+                { "$unwind": "$cmd" },
+                { "$replaceWith": "$cmd" },
+                // Collapse to one candidate per command: latest metadata + full frequency.
+                { "$sort": { "timestamp": -1 } },
+                { "$group": {
+                    "_id": "$command",
+                    "command": { "$first": "$command" },
+                    "cwd": { "$first": "$cwd" },
+                    "repo": { "$first": "$repo" },
+                    "timestamp": { "$first": "$timestamp" },
+                    "exit_code": { "$first": "$exit_code" },
+                    "session_id": { "$first": "$session_id" },
+                    "frequency": { "$sum": 1_i64 },
+                } },
+            ]
+        }
+    }
+}
+
 fn parse_results(cursor_results: Vec<Document>) -> Vec<PipelineScoredResult> {
     cursor_results
         .into_iter()
@@ -363,33 +455,20 @@ fn parse_results(cursor_results: Vec<Document>) -> Vec<PipelineScoredResult> {
 }
 
 impl MongoDbStore {
-    /// Pre-fetch the total transition count for a (repo, from_command) pair.
-    async fn total_transition_count(
-        &self,
-        repo: &str,
-        from_command: &str,
-    ) -> Result<i64, StorageError> {
-        use futures_util::StreamExt;
+    /// Build the text-search pipeline (retrieval + scoring). When `query_vector`
+    /// is provided, a `$unionWith($vectorSearch)` branch contributes semantic
+    /// candidates with `embedding_similarity`, merged with the `$search` results
+    /// by command text. Both `$search` and `$vectorSearch` require `mongot`.
+    fn build_text_pipeline(ctx: &PipelineContext, query_vector: Option<&[f32]>) -> Vec<Document> {
+        let pool = ctx.candidate_pool_size as i64;
 
-        let pipeline = vec![
-            doc! { "$match": { "repo": repo, "from_command": from_command } },
-            doc! { "$group": { "_id": Bson::Null, "total": { "$sum": "$count" } } },
-        ];
-
-        let mut cursor = self.transitions.aggregate(pipeline).await.map_err(map_db_err)?;
-        if let Some(doc_result) = cursor.next().await {
-            let d = doc_result.map_err(map_db_err)?;
-            Ok(d.get_i64("total").unwrap_or(0))
-        } else {
-            Ok(0)
-        }
-    }
-
-    /// Build the text search pipeline (retrieval + scoring).
-    fn build_text_pipeline(ctx: &PipelineContext, total_transitions: i64) -> Vec<Document> {
+        // Stage 1: full-text retrieval via Atlas-style $search (mongot).
         let mut stages = vec![
-            doc! { "$match": { "$text": { "$search": &ctx.query } } },
-            doc! { "$addFields": { "text_score": { "$meta": "textScore" } } },
+            doc! { "$search": {
+                "index": SEARCH_INDEX,
+                "text": { "query": &ctx.query, "path": "command" }
+            } },
+            doc! { "$addFields": { "text_score": { "$meta": "searchScore" } } },
             doc! { "$sort": { "timestamp": -1 } },
             doc! { "$group": {
                 "_id": "$command",
@@ -403,15 +482,78 @@ impl MongoDbStore {
                 "frequency": { "$sum": 1_i64 },
             } },
             doc! { "$sort": { "text_score": -1 } },
-            doc! { "$limit": ctx.candidate_pool_size as i64 },
+            doc! { "$limit": pool },
         ];
 
-        stages.extend(build_scoring_stages(ctx, total_transitions));
+        // Optional vector branch: $unionWith a sub-pipeline that STARTS with
+        // $vectorSearch (a required first-stage), grouped by command.
+        if let Some(vec) = query_vector {
+            let qvec: Vec<Bson> = vec.iter().map(|v| Bson::Double(*v as f64)).collect();
+            stages.push(doc! {
+                "$unionWith": {
+                    "coll": "commands",
+                    "pipeline": [
+                        { "$vectorSearch": {
+                            "index": VECTOR_INDEX,
+                            "path": "embedding",
+                            "queryVector": qvec,
+                            "numCandidates": pool * 10,
+                            "limit": pool,
+                        } },
+                        { "$addFields": { "embedding_similarity": { "$meta": "vectorSearchScore" } } },
+                        { "$sort": { "timestamp": -1 } },
+                        { "$group": {
+                            "_id": "$command",
+                            "command": { "$first": "$command" },
+                            "cwd": { "$first": "$cwd" },
+                            "repo": { "$first": "$repo" },
+                            "timestamp": { "$first": "$timestamp" },
+                            "exit_code": { "$first": "$exit_code" },
+                            "session_id": { "$first": "$session_id" },
+                            "embedding_similarity": { "$max": "$embedding_similarity" },
+                            "frequency": { "$sum": 1_i64 },
+                        } },
+                    ]
+                }
+            });
+        }
+
+        // Optional Markov-seed branch: pull the successors of `previous_command`
+        // into the pool so a strongly-predicted next command competes even when
+        // $search/$vectorSearch wouldn't have surfaced it (parity with SQLite).
+        if let Some(ref prev_cmd) = ctx.previous_command {
+            stages.push(markov_seed_union(prev_cmd));
+        }
+
+        // If either branch ran, merge by command: max scores, max frequency
+        // ($max avoids double-counting a doc matched by multiple branches),
+        // first metadata. Missing score fields are null → ignored by $max.
+        if query_vector.is_some() || ctx.previous_command.is_some() {
+            stages.push(doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "text_score": { "$max": "$text_score" },
+                "embedding_similarity": { "$max": "$embedding_similarity" },
+                "frequency": { "$max": "$frequency" },
+            } });
+        }
+
+        stages.extend(build_scoring_stages(ctx));
         stages
     }
 
-    /// Build the empty-query pipeline (recent commands + scoring).
-    fn build_recent_pipeline(ctx: &PipelineContext, total_transitions: i64) -> Vec<Document> {
+    /// Build the empty-query pipeline (recent commands + scoring). No vector
+    /// union: empty queries can't be embedded meaningfully, and the modes that
+    /// use them (predict_next/ghost_text) have `embedding_weight = 0`. When a
+    /// `previous_command` is present (predict_next), a Markov-seed `$unionWith`
+    /// injects its successors so a strongly-predicted next command can surface
+    /// even if it aged out of the recent window — parity with the SQLite path.
+    fn build_recent_pipeline(ctx: &PipelineContext) -> Vec<Document> {
         let mut stages = vec![
             doc! { "$sort": { "timestamp": -1 } },
             doc! { "$group": {
@@ -428,8 +570,36 @@ impl MongoDbStore {
             doc! { "$limit": ctx.candidate_pool_size as i64 },
         ];
 
-        stages.extend(build_scoring_stages(ctx, total_transitions));
+        if let Some(ref prev_cmd) = ctx.previous_command {
+            stages.push(markov_seed_union(prev_cmd));
+            // Merge the recent + Markov-seed branches by command: first metadata,
+            // max frequency ($max, not $sum — both branches compute the command's
+            // full frequency, so summing would double-count a shared command).
+            stages.push(doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$max": "$frequency" },
+            } });
+        }
+
+        stages.extend(build_scoring_stages(ctx));
         stages
+    }
+
+    /// Choose and build the right pipeline for `ctx`, embedding the query for the
+    /// vector branch when an embedder is available.
+    fn build_pipeline_for(&self, ctx: &PipelineContext) -> Vec<Document> {
+        if ctx.query.trim().is_empty() {
+            Self::build_recent_pipeline(ctx)
+        } else {
+            let qvec = self.embed_query(&ctx.query);
+            Self::build_text_pipeline(ctx, qvec.as_deref())
+        }
     }
 
     /// Execute the full scoring pipeline and return scored results.
@@ -439,18 +609,7 @@ impl MongoDbStore {
     ) -> Result<Vec<PipelineScoredResult>, StorageError> {
         use futures_util::StreamExt;
 
-        let total_transitions = if let Some(ref prev_cmd) = ctx.previous_command {
-            let repo = ctx.current_repo.as_deref().unwrap_or("");
-            self.total_transition_count(repo, prev_cmd).await?
-        } else {
-            0
-        };
-
-        let pipeline = if ctx.query.trim().is_empty() {
-            Self::build_recent_pipeline(ctx, total_transitions)
-        } else {
-            Self::build_text_pipeline(ctx, total_transitions)
-        };
+        let pipeline = self.build_pipeline_for(ctx);
 
         let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
 
@@ -469,19 +628,7 @@ impl MongoDbStore {
     ) -> Result<(Vec<PipelineScoredResult>, Vec<Document>), StorageError> {
         use futures_util::StreamExt;
 
-        let total_transitions = if let Some(ref prev_cmd) = ctx.previous_command {
-            let repo = ctx.current_repo.as_deref().unwrap_or("");
-            self.total_transition_count(repo, prev_cmd).await?
-        } else {
-            0
-        };
-
-        let pipeline = if ctx.query.trim().is_empty() {
-            Self::build_recent_pipeline(ctx, total_transitions)
-        } else {
-            Self::build_text_pipeline(ctx, total_transitions)
-        };
-
+        let pipeline = self.build_pipeline_for(ctx);
         let pipeline_clone = pipeline.clone();
 
         let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
@@ -495,6 +642,102 @@ impl MongoDbStore {
     }
 }
 
+/// Pure pipeline-construction tests — no MongoDB required, so they always run.
+/// They lock in the *shape* of the generated aggregation (hybrid stages, 3-level
+/// Markov) which the type checker can't verify.
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+
+    fn ctx(query: &str, prev: Option<&str>) -> PipelineContext {
+        PipelineContext {
+            query: query.to_string(),
+            current_repo: Some("/repo".to_string()),
+            current_cwd: "/repo/src".to_string(),
+            previous_command: prev.map(String::from),
+            now: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            weights: ScoringWeights::default(),
+            limit: 10,
+            candidate_pool_size: 50,
+        }
+    }
+
+    /// Render every stage to a single string for substring assertions.
+    fn dump(stages: &[Document]) -> String {
+        stages.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn text_pipeline_uses_search_and_no_vector_without_embedding() {
+        let stages = MongoDbStore::build_text_pipeline(&ctx("cargo build", None), None);
+        let s = dump(&stages);
+        assert!(s.contains("$search"), "text pipeline must use $search: {s}");
+        assert!(!s.contains("$vectorSearch"), "no vector branch without an embedding");
+        assert!(!s.contains("$unionWith"), "no union without an embedding");
+    }
+
+    #[test]
+    fn text_pipeline_adds_vector_union_with_embedding() {
+        let qvec = vec![0.1_f32; 384];
+        let stages = MongoDbStore::build_text_pipeline(&ctx("cargo build", None), Some(&qvec));
+        let s = dump(&stages);
+        assert!(s.contains("$search"), "still has the text branch");
+        assert!(s.contains("$unionWith"), "hybrid must $unionWith the vector branch");
+        assert!(s.contains("$vectorSearch"), "union sub-pipeline must $vectorSearch");
+    }
+
+    #[test]
+    fn recent_pipeline_has_no_search_or_vector() {
+        let stages = MongoDbStore::build_recent_pipeline(&ctx("", Some("git add .")));
+        let s = dump(&stages);
+        assert!(!s.contains("$search"), "empty-query path is recent-scan, no $search");
+        assert!(!s.contains("$vectorSearch"), "empty-query path has no vector branch");
+    }
+
+    #[test]
+    fn recent_pipeline_seeds_markov_with_previous_command() {
+        // With a previous command, the recent pool is augmented by a Markov-seed
+        // $unionWith on the transitions collection (parity with SQLite).
+        let with_prev = dump(&MongoDbStore::build_recent_pipeline(&ctx("", Some("git add ."))));
+        assert!(with_prev.contains("$unionWith"), "predict_next must seed Markov successors");
+        assert!(with_prev.contains("transitions"), "seed unions the transitions collection");
+        assert!(with_prev.contains("from_command"), "seed matches the previous command");
+
+        // Without one, the empty-query path is a plain recent scan — no union.
+        let no_prev = dump(&MongoDbStore::build_recent_pipeline(&ctx("", None)));
+        assert!(!no_prev.contains("$unionWith"), "no Markov seed without a previous command");
+    }
+
+    #[test]
+    fn text_pipeline_seeds_markov_with_previous_command() {
+        // The typed-search path also seeds Markov successors so a predicted next
+        // command competes even when $search wouldn't have surfaced it.
+        let stages = MongoDbStore::build_text_pipeline(&ctx("cargo", Some("git add .")), None);
+        let s = dump(&stages);
+        assert!(s.contains("$search"), "still retrieves via $search");
+        assert!(s.contains("transitions"), "seeds the transitions collection");
+        assert!(s.contains("from_command"), "seed matches the previous command");
+    }
+
+    #[test]
+    fn scoring_stages_markov_is_three_level() {
+        let stages = build_scoring_stages(&ctx("cargo", Some("git add .")));
+        let s = dump(&stages);
+        // Global $lookup (no repo filter) + the global-level blend vars.
+        assert!(s.contains("\"$lookup\"") || s.contains("$lookup"), "markov needs a $lookup");
+        assert!(s.contains("txns"), "looked-up transitions array is named txns");
+        assert!(s.contains("global_total"), "3-level blend references global_total");
+        assert!(s.contains("global_excl_total"), "3-level blend uses an exclusive global prior");
+    }
+
+    #[test]
+    fn scoring_stages_markov_zero_without_previous_command() {
+        let stages = build_scoring_stages(&ctx("cargo", None));
+        let s = dump(&stages);
+        assert!(!s.contains("txns"), "no transition lookup when there is no previous command");
+    }
+}
+
 /// Integration tests for the aggregation pipeline. Gated by the `TEST_MONGODB`
 /// env var (e.g., `TEST_MONGODB=mongodb://localhost:27017 cargo test ...`) —
 /// without it, these tests no-op so CI without MongoDB stays green.
@@ -505,10 +748,10 @@ impl MongoDbStore {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::storage::HistoryStore;
+    use crate::scoring::markov_blend_score;
+    use crate::storage::{HistoryStore, Transition};
     use crate::types::Command;
     use chrono::Utc;
-    use mongodb::bson::doc;
 
     async fn connect_and_clean() -> Option<MongoDbStore> {
         let uri = std::env::var("TEST_MONGODB").ok()?;
@@ -572,14 +815,13 @@ mod integration_tests {
         store.save_command(&make_cmd("git diff",    "/repo", "/repo")).await.unwrap();
         store.record_transition("/repo", "/repo", "git status", "git diff").await.unwrap();
 
-        // (query, previous_command) — covers text path, empty-query path,
-        // FTS miss, and the with/without `previous_command` branch in
-        // `total_transition_count`.
+        // Empty-query (recent-scan) cases only — these exercise the in-DB
+        // scoring + 3-level Markov $lookup without needing `mongot`. The text /
+        // hybrid `$search` shapes are covered by `pipeline_hybrid_*` under
+        // TEST_MONGODB_SEARCH.
         let cases: &[(&str, Option<&str>)] = &[
-            ("cargo",   Some("git status")),
-            ("cargo",   None),
-            ("",        Some("git status")),
-            ("zzzzzz",  None),  // FTS miss → empty result, not an error
+            ("", Some("git status")),
+            ("", None),
         ];
 
         for (query, prev) in cases {
@@ -624,7 +866,8 @@ mod integration_tests {
             store.record_transition("/repo", "/repo", "git status", "git diff").await.unwrap();
         }
 
-        let ctx = make_ctx("git diff", Some("git status"));
+        // Empty query → recent-scan path (no mongot needed); markov via $lookup.
+        let ctx = make_ctx("", Some("git status"));
         let results = store.pipeline_search(&ctx).await.unwrap();
 
         let diff = results.iter().find(|r| r.command == "git diff").expect("git diff in results");
@@ -632,5 +875,187 @@ mod integration_tests {
         assert!(markov > 0.0, "expected positive markov score for transition target, got {markov} (breakdown: {:?})", diff.breakdown);
 
         drop_db(&store).await;
+    }
+
+    /// Parity with SQLite: a strongly-predicted successor must surface even when
+    /// it has aged out of the recent candidate window. Without the Markov-seed
+    /// `$unionWith`, the in-DB recent scan alone could never return it.
+    #[tokio::test]
+    async fn pipeline_markov_seeds_successor_absent_from_recent_pool() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => { eprintln!("skipping: TEST_MONGODB not set"); return; }
+        };
+
+        // "git commit" exists in history but is the OLDEST command; the newer
+        // "ls" fills a recent pool of size 1, evicting "git commit" entirely.
+        store.save_command(&make_cmd("git commit", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("ls",         "/repo", "/repo")).await.unwrap();
+        store.record_transition_bulk("/repo", "/repo", "git add .", "git commit", 5).await.unwrap();
+
+        let mut ctx = make_ctx("", Some("git add ."));
+        ctx.candidate_pool_size = 1; // recent scan alone would return only "ls"
+
+        let results = store.pipeline_search(&ctx).await.unwrap();
+        let commit = results.iter().find(|r| r.command == "git commit").expect(
+            "Markov successor must be seeded into the pool even when absent from the recent window",
+        );
+        assert!(
+            commit.breakdown.get("markov").copied().unwrap_or(0.0) > 0.0,
+            "seeded successor must carry its markov score, got breakdown {:?}",
+            commit.breakdown
+        );
+
+        drop_db(&store).await;
+    }
+
+    /// The in-pipeline 3-level Markov blend must match the Rust scorer
+    /// (`markov_blend_score`) bit-for-bit on the same data. Uses the empty-query
+    /// path so no `mongot` is required. Default weights → markov_weight = 1.0, so
+    /// `breakdown["markov"]` equals the raw blend.
+    #[tokio::test]
+    async fn pipeline_markov_matches_rust_scorer() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => { eprintln!("skipping: TEST_MONGODB not set"); return; }
+        };
+
+        store.save_command(&make_cmd("git commit", "/repoA", "/repoA/src")).await.unwrap();
+        store.save_command(&make_cmd("git push",   "/repoA", "/repoA/src")).await.unwrap();
+
+        // Transitions across two repos + two cwds, all from "git add .".
+        store.record_transition_bulk("/repoA", "/repoA/src",   "git add .", "git commit", 5).await.unwrap();
+        store.record_transition_bulk("/repoA", "/repoA/tests", "git add .", "git commit", 2).await.unwrap();
+        store.record_transition_bulk("/repoA", "/repoA/src",   "git add .", "git push",   1).await.unwrap();
+        store.record_transition_bulk("/repoB", "/repoB",       "git add .", "git commit", 3).await.unwrap();
+        store.record_transition_bulk("/repoB", "/repoB",       "git add .", "git push",   4).await.unwrap();
+
+        let mut ctx = make_ctx("", Some("git add ."));
+        ctx.current_repo = Some("/repoA".to_string());
+        ctx.current_cwd = "/repoA/src".to_string();
+
+        let results = store.pipeline_search(&ctx).await.unwrap();
+        let commit = results.iter().find(|r| r.command == "git commit").expect("git commit present");
+        let pipeline_markov = commit.breakdown.get("markov").copied().unwrap_or(0.0);
+
+        // Reconstruct the same view the Rust scorer sees: repo-scoped + global.
+        let now = Utc::now();
+        let t = |to: &str, cwd: &str, count: u64| Transition {
+            from_command: "git add .".into(), to_command: to.into(), cwd: cwd.into(), count, last_seen: now,
+        };
+        let repo_transitions = vec![
+            t("git commit", "/repoA/src", 5),
+            t("git commit", "/repoA/tests", 2),
+            t("git push",   "/repoA/src", 1),
+        ];
+        let global_transitions = vec![
+            t("git commit", "/repoA/src", 5),
+            t("git commit", "/repoA/tests", 2),
+            t("git push",   "/repoA/src", 1),
+            t("git commit", "/repoB", 3),
+            t("git push",   "/repoB", 4),
+        ];
+        let expected = markov_blend_score("git commit", "/repoA/src", &repo_transitions, &global_transitions);
+
+        assert!(
+            (pipeline_markov - expected).abs() < 1e-6,
+            "pipeline markov {pipeline_markov} != rust scorer {expected}"
+        );
+
+        drop_db(&store).await;
+    }
+
+    /// A brand-new repo (no local transitions) must fall back to the pure global
+    /// prior, exactly like the Rust scorer's 3-level blend.
+    #[tokio::test]
+    async fn pipeline_markov_global_fallback_for_new_repo() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => { eprintln!("skipping: TEST_MONGODB not set"); return; }
+        };
+
+        store.save_command(&make_cmd("git commit", "/new", "/new")).await.unwrap();
+        store.save_command(&make_cmd("git push",   "/new", "/new")).await.unwrap();
+        // Transitions only in a different repo.
+        store.record_transition_bulk("/other", "/other", "git add .", "git commit", 8).await.unwrap();
+        store.record_transition_bulk("/other", "/other", "git add .", "git push",   2).await.unwrap();
+
+        let mut ctx = make_ctx("", Some("git add ."));
+        ctx.current_repo = Some("/new".to_string());
+        ctx.current_cwd = "/new".to_string();
+
+        let results = store.pipeline_search(&ctx).await.unwrap();
+        let commit = results.iter().find(|r| r.command == "git commit").expect("git commit present");
+        let push = results.iter().find(|r| r.command == "git push").expect("git push present");
+        let m_commit = commit.breakdown.get("markov").copied().unwrap_or(0.0);
+        let m_push = push.breakdown.get("markov").copied().unwrap_or(0.0);
+
+        // New repo → pure global prior: 8/10 vs 2/10.
+        assert!((m_commit - 0.8).abs() < 1e-6, "commit markov should be 8/10, got {m_commit}");
+        assert!((m_push - 0.2).abs() < 1e-6, "push markov should be 2/10, got {m_push}");
+
+        drop_db(&store).await;
+    }
+
+    /// Hybrid text + vector path. Requires `mongot` (Community 8.2 Search) plus
+    /// the `command_search` + `embedding_index` indexes, and the embedder
+    /// (`neural-embeddings`). Gated by TEST_MONGODB_SEARCH so it no-ops otherwise.
+    #[cfg(feature = "neural-embeddings")]
+    #[tokio::test]
+    async fn pipeline_hybrid_populates_embedding() {
+        use std::sync::Arc;
+        let uri = match std::env::var("TEST_MONGODB_SEARCH") {
+            Ok(u) if !u.is_empty() => u,
+            _ => { eprintln!("skipping: TEST_MONGODB_SEARCH not set"); return; }
+        };
+        let embedder: Arc<dyn crate::embedder::Embedder> =
+            Arc::new(crate::embedder::SentenceEmbedder::new().expect("load embedder"));
+        // Self-contained: own throwaway DB with its own Search indexes (dropped at
+        // the end), so the test doesn't depend on any externally-created indexes.
+        let db_name = format!("command_rec_hybrid_test_{}", uuid::Uuid::new_v4().simple());
+        let store = MongoDbStore::connect(&uri, &db_name, Some(embedder))
+            .await
+            .expect("connect to TEST_MONGODB_SEARCH");
+
+        // Seed first (creates the collection + writes embeddings), then create the
+        // Search indexes so mongot initial-syncs the existing docs.
+        store.save_command(&make_cmd("docker compose up -d", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("cargo build --release", "/repo", "/repo")).await.unwrap();
+
+        let idx = mongodb::Client::with_uri_str(&uri).await.unwrap()
+            .database(&db_name)
+            .run_command(doc! {
+                "createSearchIndexes": "commands",
+                "indexes": [
+                    { "name": "command_search", "type": "search",
+                      "definition": { "mappings": { "dynamic": false,
+                          "fields": { "command": { "type": "string" } } } } },
+                    { "name": "embedding_index", "type": "vectorSearch",
+                      "definition": { "fields": [ { "type": "vector", "path": "embedding",
+                          "numDimensions": 384, "similarity": "cosine" } ] } },
+                ]
+            })
+            .await;
+        if let Err(e) = idx {
+            eprintln!("createSearchIndexes failed (mongot required for this test): {e}");
+        }
+
+        let mut ctx = make_ctx("start containers", None);
+        ctx.weights.embedding_weight = 3.0;
+
+        // mongot indexes via change streams / initial sync with lag, so poll until
+        // the seeded docs are searchable (or give up).
+        let mut found = false;
+        for _ in 0..40 {
+            let results = store.pipeline_search(&ctx).await.unwrap();
+            if results.iter().any(|r| r.breakdown.get("embedding_similarity").copied().unwrap_or(0.0) > 0.0) {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+
+        drop_db(&store).await;
+        assert!(found, "hybrid pipeline should surface a non-zero embedding_similarity within the indexing window");
     }
 }

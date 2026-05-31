@@ -139,8 +139,7 @@ The debug server provides an interactive web UI for exploring the scoring engine
 # Start with default backend (SQLite)
 command-rec demo --port 3000
 
-# With MongoDB pipeline scoring toggle
-cargo build --release --features mongo-pipeline
+# The MongoDB backend automatically scores via the in-database aggregation pipeline
 command-rec demo --port 3000
 ```
 
@@ -151,7 +150,7 @@ Open `http://localhost:3000`. Features:
 - Weight sliders for instant re-ranking (no DB round-trip)
 - Raw DB query inspector
 - Pre-scoring candidate viewer
-- (With `mongo-pipeline` + MongoDB) Toggle between Rust and MongoDB pipeline scoring
+- MongoDB backend renders the live aggregation pipeline; SQLite shows the Rust score breakdown
 
 ## Project Structure
 
@@ -175,11 +174,11 @@ command-recommendation/
 │   │   │   ├── storage/                # Storage backends
 │   │   │   │   ├── mod.rs              # HistoryStore trait, StorageError, Transition
 │   │   │   │   ├── sqlite.rs           # SQLite backend (FTS5 + sqlite-vec)
-│   │   │   │   └── mongodb.rs          # MongoDB backend ($text + $vectorSearch)
+│   │   │   │   └── mongodb.rs          # MongoDB backend (hybrid $search + $vectorSearch)
 │   │   │   │
 │   │   │   └── scoring/                # Scoring strategies
-│   │   │       ├── mod.rs              # 7-signal Rust scoring engine
-│   │   │       └── pipeline.rs         # MongoDB aggregation pipeline scoring (mongo-pipeline feature)
+│   │   │       ├── mod.rs              # Rust scoring engine (SQLite backend)
+│   │   │       └── pipeline.rs         # MongoDB in-database aggregation pipeline scoring
 │   │   │
 │   │   └── benches/
 │   │       └── benchmarks.rs           # Criterion benchmarks (SQLite, MongoDB, pipeline, embeddings)
@@ -210,4 +209,3 @@ command-recommendation/
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `neural-embeddings` | Sentence-transformer model, sqlite-vec virtual table, embedding computation on save/search                                 |
 | `accelerate`        | Apple Accelerate framework for faster model inference (macOS only, must combine with `neural-embeddings`)                  |
-| `mongo-pipeline`    | MongoDB aggregation pipeline scoring — all 7 signals computed inside MongoDB. Adds pipeline toggle to the debug server UI. |

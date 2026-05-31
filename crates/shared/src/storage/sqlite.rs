@@ -6,9 +6,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 
+use crate::config::ScoringWeights;
 use crate::embedder::Embedder;
+use crate::scoring::{score_candidates, ScoringContext};
 use crate::storage::{DeleteOutcome, HistoryStore, StorageError, Transition};
-use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
+use crate::types::{Command, CommandCandidate, Recommendation, SearchDebugInfo, SearchQuery};
 
 /// SQLite-backed implementation of the HistoryStore trait.
 ///
@@ -606,120 +608,59 @@ impl HistoryStore for SqliteStore {
         .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
     }
 
-    async fn search_commands(
+    async fn recommend(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        let conn = self.conn.clone();
-        let query = query.clone();
-        #[cfg(feature = "neural-embeddings")]
-        let embedder = self.embedder.clone();
+        weights: &ScoringWeights,
+    ) -> Result<Vec<Recommendation>, StorageError> {
+        let mut query = query.clone();
+        if query.candidate_pool_size.is_none() {
+            query.candidate_pool_size = Some(weights.candidate_pool_size);
+        }
 
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|e| {
-                StorageError::Database(format!("lock poisoned: {e}"))
-            })?;
+        let current_repo = query.repo.clone();
+        let current_cwd = query.cwd.clone().unwrap_or_default();
+        let query_text = query.query.clone();
 
-            let search_limit = query.candidate_pool_size.unwrap_or(200);
-
-            // Filter Markov candidates: in prefix mode, only those that start with the typed query.
-            let markov_filtered: Vec<String> = if query.markov_candidates.is_empty() {
-                Vec::new()
-            } else if query.prefix_only {
-                let q = query.query.as_str();
-                query.markov_candidates.iter().filter(|c| c.starts_with(q)).cloned().collect()
+        // Markov context: repo-scoped + global transitions for the previous command.
+        let (markov_transitions, global_markov_transitions) =
+            if let Some(ref prev_cmd) = query.previous_command {
+                let repo = current_repo.as_deref().unwrap_or("");
+                let (repo_res, global_res) = tokio::join!(
+                    self.get_transitions(repo, prev_cmd),
+                    self.get_global_transitions(prev_cmd),
+                );
+                (repo_res.unwrap_or_default(), global_res.unwrap_or_default())
             } else {
-                query.markov_candidates.clone()
-            };
-            let markov_hydrated = if markov_filtered.is_empty() {
-                Vec::new()
-            } else {
-                SqliteStore::hydrate_commands_by_text(&conn, &markov_filtered)?
+                (Vec::new(), Vec::new())
             };
 
-            // Prefix-only: fast LIKE scan, skip FTS5 and embeddings
-            if query.prefix_only {
-                let prefix_results = SqliteStore::prefix_search(&conn, &query, search_limit)?;
-                if markov_hydrated.is_empty() {
-                    return Ok(prefix_results);
+        // Seed retrieval with Markov transition targets so high-probability
+        // next-commands can compete even when text search wouldn't surface them.
+        if !markov_transitions.is_empty() || !global_markov_transitions.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let mut cands = Vec::new();
+            for t in markov_transitions.iter().chain(global_markov_transitions.iter()) {
+                if seen.insert(t.to_command.clone()) {
+                    cands.push(t.to_command.clone());
                 }
-                return Ok(merge_candidates(vec![prefix_results, markov_hydrated]));
             }
+            query.markov_candidates = cands;
+        }
 
-            // Empty query: return recent commands (no text search needed)
-            if query.query.trim().is_empty() {
-                let recent = SqliteStore::recent_commands(&conn, search_limit)?;
-                if markov_hydrated.is_empty() {
-                    return Ok(recent);
-                }
-                return Ok(merge_candidates(vec![recent, markov_hydrated]));
-            }
-
-            let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("FTS5 search failed (likely bad query): {e}");
-                    Vec::new()
-                }
-            };
-
-            #[cfg(feature = "neural-embeddings")]
-            let vec_results = SqliteStore::vec_search(&conn, &query, search_limit, &embedder)?;
-            #[cfg(not(feature = "neural-embeddings"))]
-            let vec_results: Vec<CommandCandidate> = Vec::new();
-
-            if vec_results.is_empty() && markov_hydrated.is_empty() {
-                return Ok(fts_results);
-            }
-            Ok(merge_candidates(vec![fts_results, vec_results, markov_hydrated]))
-        })
-        .await
-        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
-    }
-
-    async fn search_commands_debug(
-        &self,
-        query: &SearchQuery,
-    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
-        let raw_query = if query.query.trim().is_empty() {
-            format!(
-                "SELECT ... FROM commands GROUP BY command ORDER BY MAX(id) DESC LIMIT {}",
-                query.candidate_pool_size.unwrap_or(200)
-            )
-        } else {
-            let fts_query = query
-                .query
-                .split_whitespace()
-                .filter(|word| {
-                    let upper = word.to_uppercase();
-                    !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR")
-                })
-                .map(|word| format!("\"{}\"*", word.replace('"', "")))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp, \
-                 latest.exit_code, latest.session_id, sub.best_rank, sub.freq \
-                 FROM (\
-                     SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank \
-                     FROM commands_fts f JOIN commands c ON c.id = f.rowid \
-                     WHERE commands_fts MATCH '{fts_query}' \
-                     GROUP BY c.command\
-                 ) sub \
-                 JOIN commands latest ON latest.id = sub.latest_id \
-                 ORDER BY sub.best_rank \
-                 LIMIT {}",
-                query.candidate_pool_size.unwrap_or(200)
-            )
+        let candidates = self.search_commands(&query).await?;
+        let context = ScoringContext {
+            current_repo,
+            current_cwd,
+            query: query_text,
+            now: chrono::Utc::now(),
+            markov_transitions,
+            global_markov_transitions,
+            weights: weights.clone(),
         };
-
-        let candidates = self.search_commands(query).await?;
-        let info = SearchDebugInfo {
-            backend: "sqlite".to_string(),
-            raw_query,
-            candidates_found: candidates.len(),
-        };
-        Ok((candidates, info))
+        let mut recommendations = score_candidates(candidates, &context);
+        recommendations.truncate(query.limit);
+        Ok(recommendations)
     }
 
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {
@@ -1177,6 +1118,130 @@ impl HistoryStore for SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// Retrieve scored candidates for a query (FTS5 + optional vector search +
+    /// Markov hydration), merged by command text. Inherent method — the SQLite
+    /// `recommend()` path, benches, and unit tests call it directly; it is no
+    /// longer part of the `HistoryStore` trait.
+    pub async fn search_commands(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<Vec<CommandCandidate>, StorageError> {
+        let conn = self.conn.clone();
+        let query = query.clone();
+        #[cfg(feature = "neural-embeddings")]
+        let embedder = self.embedder.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| {
+                StorageError::Database(format!("lock poisoned: {e}"))
+            })?;
+
+            let search_limit = query.candidate_pool_size.unwrap_or(200);
+
+            // Filter Markov candidates: in prefix mode, only those that start with the typed query.
+            let markov_filtered: Vec<String> = if query.markov_candidates.is_empty() {
+                Vec::new()
+            } else if query.prefix_only {
+                let q = query.query.as_str();
+                query.markov_candidates.iter().filter(|c| c.starts_with(q)).cloned().collect()
+            } else {
+                query.markov_candidates.clone()
+            };
+            let markov_hydrated = if markov_filtered.is_empty() {
+                Vec::new()
+            } else {
+                SqliteStore::hydrate_commands_by_text(&conn, &markov_filtered)?
+            };
+
+            // Prefix-only: fast LIKE scan, skip FTS5 and embeddings
+            if query.prefix_only {
+                let prefix_results = SqliteStore::prefix_search(&conn, &query, search_limit)?;
+                if markov_hydrated.is_empty() {
+                    return Ok(prefix_results);
+                }
+                return Ok(merge_candidates(vec![prefix_results, markov_hydrated]));
+            }
+
+            // Empty query: return recent commands (no text search needed)
+            if query.query.trim().is_empty() {
+                let recent = SqliteStore::recent_commands(&conn, search_limit)?;
+                if markov_hydrated.is_empty() {
+                    return Ok(recent);
+                }
+                return Ok(merge_candidates(vec![recent, markov_hydrated]));
+            }
+
+            let fts_results = match SqliteStore::fts5_search(&conn, &query, search_limit) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("FTS5 search failed (likely bad query): {e}");
+                    Vec::new()
+                }
+            };
+
+            #[cfg(feature = "neural-embeddings")]
+            let vec_results = SqliteStore::vec_search(&conn, &query, search_limit, &embedder)?;
+            #[cfg(not(feature = "neural-embeddings"))]
+            let vec_results: Vec<CommandCandidate> = Vec::new();
+
+            if vec_results.is_empty() && markov_hydrated.is_empty() {
+                return Ok(fts_results);
+            }
+            Ok(merge_candidates(vec![fts_results, vec_results, markov_hydrated]))
+        })
+        .await
+        .map_err(|e| StorageError::Database(format!("task join error: {e}")))?
+    }
+
+    /// Like `search_commands`, but also returns the raw SQL sent to SQLite for
+    /// the demo/debug UI. Inherent method (SQLite-only).
+    pub async fn search_commands_debug(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
+        let raw_query = if query.query.trim().is_empty() {
+            format!(
+                "SELECT ... FROM commands GROUP BY command ORDER BY MAX(id) DESC LIMIT {}",
+                query.candidate_pool_size.unwrap_or(200)
+            )
+        } else {
+            let fts_query = query
+                .query
+                .split_whitespace()
+                .filter(|word| {
+                    let upper = word.to_uppercase();
+                    !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR")
+                })
+                .map(|word| format!("\"{}\"*", word.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "SELECT latest.command, latest.cwd, latest.repo, latest.timestamp, \
+                 latest.exit_code, latest.session_id, sub.best_rank, sub.freq \
+                 FROM (\
+                     SELECT c.command, COUNT(*) as freq, MAX(c.id) as latest_id, MIN(f.rank) as best_rank \
+                     FROM commands_fts f JOIN commands c ON c.id = f.rowid \
+                     WHERE commands_fts MATCH '{fts_query}' \
+                     GROUP BY c.command\
+                 ) sub \
+                 JOIN commands latest ON latest.id = sub.latest_id \
+                 ORDER BY sub.best_rank \
+                 LIMIT {}",
+                query.candidate_pool_size.unwrap_or(200)
+            )
+        };
+
+        let candidates = self.search_commands(query).await?;
+        let info = SearchDebugInfo {
+            backend: "sqlite".to_string(),
+            raw_query,
+            candidates_found: candidates.len(),
+        };
+        Ok((candidates, info))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,6 +1256,36 @@ mod tests {
             exit_code: 0,
             session_id: session.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn test_recommend_ranks_and_truncates() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for _ in 0..3 {
+            store.save_command(&make_command("cargo build", "/project", Some("/project"), "s1")).await.unwrap();
+        }
+        store.save_command(&make_command("cargo test", "/project", Some("/project"), "s1")).await.unwrap();
+        store.save_command(&make_command("ls", "/other", Some("/other"), "s2")).await.unwrap();
+
+        let query = SearchQuery {
+            query: "cargo".to_string(),
+            repo: Some("/project".to_string()),
+            cwd: Some("/project".to_string()),
+            previous_command: None,
+            limit: 1,
+            candidate_pool_size: None,
+            prefix_only: false,
+            markov_candidates: Vec::new(),
+        };
+        let weights = ScoringWeights::default();
+        let recs = store.recommend(&query, &weights).await.unwrap();
+
+        // limit=1 is honored, and the top result is a project-local cargo command
+        // ranked by the in-Rust scorer with a populated breakdown.
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].command.starts_with("cargo"));
+        assert!(recs[0].score_breakdown.contains_key("repo_match"));
+        assert!(recs[0].score > 0.0);
     }
 
     #[tokio::test]

@@ -189,9 +189,6 @@ fn cli_enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "accelerate") {
         f.push("accelerate");
     }
-    if cfg!(feature = "mongo-pipeline") {
-        f.push("mongo-pipeline");
-    }
     f
 }
 

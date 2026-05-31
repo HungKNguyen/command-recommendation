@@ -22,7 +22,6 @@ pub use ipc::{
     PredictNextResponse, SearchResponse, Status, StatusResponse,
 };
 pub use storage::mongodb::MongoDbStore;
-#[cfg(feature = "mongo-pipeline")]
 pub use scoring::pipeline::{PipelineContext, PipelineScoredResult};
 pub use scoring::{markov_blend_score, score_candidates, ScoringContext};
 pub use session::{generate_session_id, validate_session_id, SessionError};

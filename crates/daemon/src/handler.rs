@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use command_rec_shared::{
-    score_candidates, Command, IpcRequest, IpcResponse, ScoringConfig, ScoringContext,
-    ScoringWeights, SearchQuery,
+    Command, IpcRequest, IpcResponse, ScoringConfig, ScoringWeights, SearchQuery,
 };
 use tokio::sync::Mutex;
 
@@ -30,9 +29,6 @@ fn enabled_features() -> Vec<String> {
     }
     if cfg!(feature = "accelerate") {
         f.push("accelerate".to_string());
-    }
-    if cfg!(feature = "mongo-pipeline") {
-        f.push("mongo-pipeline".to_string());
     }
     f
 }
@@ -174,55 +170,11 @@ pub async fn handle_search_request(
     query.candidate_pool_size = Some(pool_size);
     query.limit = query.limit.min(MAX_LIMIT);
 
-    let query_text = query.query.clone();
-    let current_repo = query.repo.clone();
-    let current_cwd = query.cwd.clone().unwrap_or_default();
-
-    let (markov_transitions, global_markov_transitions) =
-        if let Some(ref prev_cmd) = query.previous_command {
-            let repo = current_repo.as_deref().unwrap_or("");
-            let repo_fut = store.get_transitions(repo, prev_cmd);
-            let global_fut = store.get_global_transitions(prev_cmd);
-            let (repo_res, global_res) = tokio::join!(repo_fut, global_fut);
-            let repo_t = repo_res.unwrap_or_else(|e| {
-                tracing::warn!("Failed to get Markov transitions: {e}");
-                Vec::new()
-            });
-            let global_t = global_res.unwrap_or_else(|e| {
-                tracing::warn!("Failed to get global Markov transitions: {e}");
-                Vec::new()
-            });
-            (repo_t, global_t)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-    // Seed retrieval with Markov transition targets so high-probability next-commands
-    // can compete in the candidate pool even when text search wouldn't have found them.
-    if !markov_transitions.is_empty() || !global_markov_transitions.is_empty() {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut cands: Vec<String> = Vec::new();
-        for t in markov_transitions.iter().chain(global_markov_transitions.iter()) {
-            if seen.insert(t.to_command.clone()) {
-                cands.push(t.to_command.clone());
-            }
-        }
-        query.markov_candidates = cands;
-    }
-
-    match store.search_commands(&query).await {
-        Ok(candidates) => {
-            let context = ScoringContext {
-                current_repo,
-                current_cwd,
-                query: query_text,
-                now: chrono::Utc::now(),
-                markov_transitions,
-                global_markov_transitions,
-                weights: scoring_weights.clone(),
-            };
-            let mut recommendations = score_candidates(candidates, &context);
-            recommendations.truncate(query.limit);
+    // Each backend owns its scoring strategy: SQLite retrieves + ranks in Rust,
+    // MongoDB runs the in-database aggregation pipeline. Markov seeding, context
+    // building, and truncation live inside the store's `recommend`.
+    match store.recommend(&query, scoring_weights).await {
+        Ok(recommendations) => {
             IpcResponse::SearchResponse(command_rec_shared::SearchResponse { recommendations })
         }
         Err(e) => {

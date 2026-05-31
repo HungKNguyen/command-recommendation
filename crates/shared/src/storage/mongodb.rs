@@ -6,11 +6,13 @@ use chrono::{DateTime, Utc};
 use mongodb::bson::{self, doc, Bson, Document};
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Collection, IndexModel};
-use tracing::{info, warn};
+use tracing::info;
 
+use crate::config::ScoringWeights;
 use crate::embedder::Embedder;
+use crate::scoring::pipeline::PipelineContext;
 use crate::storage::{DeleteOutcome, HistoryStore, StorageError, Transition};
-use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
+use crate::types::{Command, Recommendation, SearchQuery};
 
 /// MongoDB-backed implementation of the HistoryStore trait.
 /// Supports local MongoDB 8.2+ (with `$vectorSearch`) or earlier versions (text search only).
@@ -82,9 +84,8 @@ impl MongoDbStore {
             IndexModel::builder()
                 .keys(doc! { "session_id": 1 })
                 .build(),
-            IndexModel::builder()
-                .keys(doc! { "command": "text" })
-                .build(),
+            // The `command_search` ($search) and `embedding_index` ($vectorSearch)
+            // mongot indexes are created out-of-band — see docker/ or the README.
         ];
 
         self.commands
@@ -100,6 +101,12 @@ impl MongoDbStore {
                 .build(),
             IndexModel::builder()
                 .keys(doc! { "repo": 1, "from_command": 1 })
+                .build(),
+            // Supports the global (cross-repo) transition lookup used by the
+            // 3-level Markov blend — both the Rust scorer's get_global_transitions
+            // and the aggregation pipeline's global $lookup match on from_command alone.
+            IndexModel::builder()
+                .keys(doc! { "from_command": 1 })
                 .build(),
             IndexModel::builder()
                 .keys(doc! { "last_seen": 1 })
@@ -172,251 +179,11 @@ fn doc_to_command(doc: &Document) -> Result<Command, StorageError> {
 }
 
 impl MongoDbStore {
-    /// Search using `$vectorSearch` on the embedding field.
-    ///
-    /// Requires MongoDB 8.2+ and a vector search index named "embedding_index"
-    /// on the `embedding` field of the commands collection.
-    async fn vector_search(
-        &self,
-        query: &SearchQuery,
-        limit: usize,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        use futures_util::StreamExt;
-
-        let emb = self.embedder.as_ref().ok_or_else(|| {
-            StorageError::Database("vector search requires an embedder".to_string())
-        })?;
-
-        let query_embedding = emb.embed(&query.query).map_err(|e| {
-            StorageError::Database(format!("failed to embed query: {e}"))
-        })?;
-        let query_embedding_bson: Vec<Bson> =
-            query_embedding.into_iter().map(|v| Bson::Double(v as f64)).collect();
-
-        // No repo/cwd filtering — the scoring engine handles ranking instead.
-        let vector_search_doc = doc! {
-            "index": "embedding_index",
-            "path": "embedding",
-            "queryVector": query_embedding_bson,
-            "numCandidates": (limit as i64) * 10,
-            "limit": limit as i64,
-        };
-
-        let pipeline = vec![
-            doc! { "$vectorSearch": vector_search_doc },
-            doc! { "$addFields": {
-                "vector_score": { "$meta": "vectorSearchScore" }
-            }},
-            doc! { "$limit": limit as i64 },
-        ];
-
-        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
-
-        let mut results = Vec::new();
-        while let Some(doc_result) = cursor.next().await {
-            let doc = doc_result.map_err(map_db_err)?;
-            let command = doc_to_command(&doc)?;
-            let vector_score = doc.get_f64("vector_score").unwrap_or(0.0);
-
-            let mut raw_scores = std::collections::HashMap::new();
-            raw_scores.insert("embedding_similarity".to_string(), vector_score);
-
-            results.push(CommandCandidate {
-                command,
-                raw_scores,
-            });
-        }
-
-        Ok(results)
-    }
-
-    /// Return recent unique commands when no search query is provided.
-    /// Groups by command text, returns the most recent occurrence of each,
-    /// ordered by most-recently-used first.
-    async fn recent_commands(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        use futures_util::StreamExt;
-
-        let pipeline = vec![
-            // Sort by timestamp DESC so $first picks the most recent doc per command
-            doc! { "$sort": { "timestamp": -1 } },
-            doc! { "$group": {
-                "_id": "$command",
-                "command": { "$first": "$command" },
-                "cwd": { "$first": "$cwd" },
-                "repo": { "$first": "$repo" },
-                "timestamp": { "$first": "$timestamp" },
-                "exit_code": { "$first": "$exit_code" },
-                "session_id": { "$first": "$session_id" },
-                "frequency": { "$sum": 1_i64 },
-            }},
-            doc! { "$sort": { "timestamp": -1 } },
-            doc! { "$limit": limit as i64 },
-        ];
-
-        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
-
-        let mut results = Vec::new();
-        while let Some(doc_result) = cursor.next().await {
-            let doc = doc_result.map_err(map_db_err)?;
-            let command = doc_to_command(&doc)?;
-            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
-
-            let mut raw_scores = std::collections::HashMap::new();
-            raw_scores.insert("frequency".to_string(), frequency);
-
-            results.push(CommandCandidate {
-                command,
-                raw_scores,
-            });
-        }
-
-        Ok(results)
-    }
-
-    async fn prefix_search(
-        &self,
-        query: &SearchQuery,
-        limit: usize,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        use futures_util::StreamExt;
-
-        // Escape regex metacharacters so the prefix is treated as a literal string
-        let escaped: String = query.query.chars().flat_map(|c| {
-            if r"\.+*?()[]{}|^$".contains(c) {
-                vec!['\\', c]
-            } else {
-                vec![c]
-            }
-        }).collect();
-        let pattern = format!("^{}", escaped);
-        let pipeline = vec![
-            doc! { "$match": { "command": { "$regex": &pattern } } },
-            doc! { "$sort": { "timestamp": -1 } },
-            doc! { "$group": {
-                "_id": "$command",
-                "command": { "$first": "$command" },
-                "cwd": { "$first": "$cwd" },
-                "repo": { "$first": "$repo" },
-                "timestamp": { "$first": "$timestamp" },
-                "exit_code": { "$first": "$exit_code" },
-                "session_id": { "$first": "$session_id" },
-                "frequency": { "$sum": 1_i64 },
-            }},
-            doc! { "$sort": { "timestamp": -1 } },
-            doc! { "$limit": limit as i64 },
-        ];
-
-        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
-
-        let mut results = Vec::new();
-        while let Some(doc_result) = cursor.next().await {
-            let doc = doc_result.map_err(map_db_err)?;
-            let command = doc_to_command(&doc)?;
-            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
-            let mut raw_scores = std::collections::HashMap::new();
-            raw_scores.insert("frequency".to_string(), frequency);
-            results.push(CommandCandidate { command, raw_scores });
-        }
-
-        Ok(results)
-    }
-
-    /// Hydrate `CommandCandidate`s for a given list of command texts.
-    /// Used to merge Markov transition targets into the candidate pool.
-    async fn hydrate_commands_by_text(
-        &self,
-        commands: &[String],
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        use futures_util::StreamExt;
-        if commands.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pipeline = vec![
-            doc! { "$match": { "command": { "$in": commands } } },
-            doc! { "$sort": { "timestamp": -1 } },
-            doc! { "$group": {
-                "_id": "$command",
-                "command": { "$first": "$command" },
-                "cwd": { "$first": "$cwd" },
-                "repo": { "$first": "$repo" },
-                "timestamp": { "$first": "$timestamp" },
-                "exit_code": { "$first": "$exit_code" },
-                "session_id": { "$first": "$session_id" },
-                "frequency": { "$sum": 1_i64 },
-            }},
-        ];
-        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
-        let mut results = Vec::new();
-        while let Some(doc_result) = cursor.next().await {
-            let doc = doc_result.map_err(map_db_err)?;
-            let command = doc_to_command(&doc)?;
-            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
-            let mut raw_scores = std::collections::HashMap::new();
-            raw_scores.insert("frequency".to_string(), frequency);
-            raw_scores.insert("markov_candidate".to_string(), 1.0);
-            results.push(CommandCandidate { command, raw_scores });
-        }
-        Ok(results)
-    }
-
-    /// Fallback text search using MongoDB $text index.
-    async fn text_search(
-        &self,
-        query: &SearchQuery,
-        limit: usize,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        use futures_util::StreamExt;
-
-        // No repo/cwd filtering — the scoring engine handles ranking by
-        // repo_match and cwd_match signals instead.
-        let filter = doc! {
-            "$text": { "$search": &query.query }
-        };
-
-        let pipeline = vec![
-            doc! { "$match": &filter },
-            doc! { "$addFields": { "text_score": { "$meta": "textScore" } } },
-            // Sort by timestamp DESC so $first picks the most recent doc per command
-            doc! { "$sort": { "timestamp": -1 } },
-            // Group by command text to get frequency count, keep most recent occurrence
-            doc! { "$group": {
-                "_id": "$command",
-                "command": { "$first": "$command" },
-                "cwd": { "$first": "$cwd" },
-                "repo": { "$first": "$repo" },
-                "timestamp": { "$first": "$timestamp" },
-                "exit_code": { "$first": "$exit_code" },
-                "session_id": { "$first": "$session_id" },
-                "text_score": { "$max": "$text_score" },
-                "frequency": { "$sum": 1_i64 },
-            }},
-            doc! { "$sort": { "text_score": -1 } },
-            doc! { "$limit": limit as i64 },
-        ];
-
-        let mut cursor = self.commands.aggregate(pipeline).await.map_err(map_db_err)?;
-
-        let mut results = Vec::new();
-        while let Some(doc_result) = cursor.next().await {
-            let doc = doc_result.map_err(map_db_err)?;
-            let command = doc_to_command(&doc)?;
-            let text_score = doc.get_f64("text_score").unwrap_or(0.0);
-            let frequency = doc.get_i64("frequency").unwrap_or(1) as f64;
-
-            let mut raw_scores = std::collections::HashMap::new();
-            raw_scores.insert("text_score".to_string(), text_score);
-            raw_scores.insert("frequency".to_string(), frequency);
-
-            results.push(CommandCandidate {
-                command,
-                raw_scores,
-            });
-        }
-
-        Ok(results)
+    /// Embed a query string for the in-pipeline `$vectorSearch` stage. Returns
+    /// `None` when no embedder is configured (text-only scoring) or embedding
+    /// fails — the pipeline then runs `$search`-only with no vector union.
+    pub(crate) fn embed_query(&self, text: &str) -> Option<Vec<f32>> {
+        self.embedder.as_ref()?.embed(text).ok()
     }
 }
 
@@ -428,127 +195,39 @@ impl HistoryStore for MongoDbStore {
         Ok(())
     }
 
-    async fn search_commands(
+    /// MongoDB scores entirely in-database: build the aggregation pipeline
+    /// (`scoring::pipeline`) and map its results to `Recommendation`s. Markov,
+    /// recency, fuzzy, repo/cwd and (when an embedder is present) vector
+    /// similarity are all computed in the pipeline — there is no Rust re-rank.
+    async fn recommend(
         &self,
         query: &SearchQuery,
-    ) -> Result<Vec<CommandCandidate>, StorageError> {
-        let search_limit = query.candidate_pool_size.unwrap_or(200);
-
-        // Filter Markov candidates: in prefix mode, only those that start with the typed query.
-        let markov_filtered: Vec<String> = if query.markov_candidates.is_empty() {
-            Vec::new()
-        } else if query.prefix_only {
-            let q = query.query.as_str();
-            query.markov_candidates.iter().filter(|c| c.starts_with(q)).cloned().collect()
-        } else {
-            query.markov_candidates.clone()
+        weights: &ScoringWeights,
+    ) -> Result<Vec<Recommendation>, StorageError> {
+        let ctx = PipelineContext {
+            query: query.query.clone(),
+            current_repo: query.repo.clone(),
+            current_cwd: query.cwd.clone().unwrap_or_default(),
+            previous_command: query.previous_command.clone(),
+            now: chrono::Utc::now(),
+            weights: weights.clone(),
+            limit: query.limit,
+            candidate_pool_size: query
+                .candidate_pool_size
+                .unwrap_or(weights.candidate_pool_size),
         };
 
-        // The Markov hydration is independent of any other retrieval source — kick it off
-        // concurrently with the primary search below so it doesn't add to serial latency.
-        // When there are no Markov candidates this resolves instantly to an empty Vec.
-        let hydrate_fut = async {
-            if markov_filtered.is_empty() {
-                Vec::new()
-            } else {
-                self.hydrate_commands_by_text(&markov_filtered).await.unwrap_or_default()
-            }
-        };
-
-        let merge =
-            |sources: Vec<Vec<CommandCandidate>>| -> Vec<CommandCandidate> {
-                let mut merged: std::collections::HashMap<String, CommandCandidate> =
-                    std::collections::HashMap::new();
-                for source in sources {
-                    for c in source {
-                        merged
-                            .entry(c.command.command.clone())
-                            .and_modify(|existing| {
-                                for (k, v) in &c.raw_scores {
-                                    existing.raw_scores.entry(k.clone()).or_insert(*v);
-                                }
-                            })
-                            .or_insert(c);
-                    }
-                }
-                merged.into_values().collect()
-            };
-
-        // Prefix-only: fast regex prefix scan, skip text index and embeddings.
-        if query.prefix_only {
-            let (prefix_res, markov_hydrated) =
-                tokio::join!(self.prefix_search(query, search_limit), hydrate_fut);
-            return Ok(merge(vec![prefix_res?, markov_hydrated]));
-        }
-
-        // Empty query: return recent commands (no text search needed).
-        if query.query.trim().is_empty() {
-            let (recent_res, markov_hydrated) =
-                tokio::join!(self.recent_commands(search_limit), hydrate_fut);
-            return Ok(merge(vec![recent_res?, markov_hydrated]));
-        }
-
-        // Text path: run text search, vector search, and Markov hydration concurrently.
-        // All three are independent network round-trips against MongoDB; without this
-        // join they'd serialize and dominate end-to-end search latency.
-        let text_fut = self.text_search(query, search_limit);
-        let vec_fut = async {
-            if self.embedder.is_some() {
-                self.vector_search(query, search_limit).await
-            } else {
-                Ok(Vec::new())
-            }
-        };
-        let (text_res, vec_res, markov_hydrated) = tokio::join!(text_fut, vec_fut, hydrate_fut);
-
-        let text_results = text_res.unwrap_or_else(|e| {
-            warn!("Text search failed: {e}");
-            Vec::new()
-        });
-        let vec_results = vec_res.unwrap_or_else(|e| {
-            warn!("Vector search unavailable: {e}");
-            Vec::new()
-        });
-
-        Ok(merge(vec![text_results, vec_results, markov_hydrated]))
-    }
-
-    async fn search_commands_debug(
-        &self,
-        query: &SearchQuery,
-    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
-        let raw_query = if query.query.trim().is_empty() {
-            format!(
-                r#"db.commands.aggregate([
-  {{ "$sort": {{ "timestamp": -1 }} }},
-  {{ "$group": {{ "_id": "$command", "frequency": {{ "$sum": 1 }}, ... }} }},
-  {{ "$sort": {{ "timestamp": -1 }} }},
-  {{ "$limit": {} }}
-])"#,
-                query.candidate_pool_size.unwrap_or(200)
-            )
-        } else {
-            format!(
-                r#"db.commands.aggregate([
-  {{ "$match": {{ "$text": {{ "$search": "{}" }} }} }},
-  {{ "$addFields": {{ "text_score": {{ "$meta": "textScore" }} }} }},
-  {{ "$sort": {{ "timestamp": -1 }} }},
-  {{ "$group": {{ "_id": "$command", "frequency": {{ "$sum": 1 }}, "text_score": {{ "$max": "$text_score" }}, ... }} }},
-  {{ "$sort": {{ "text_score": -1 }} }},
-  {{ "$limit": {} }}
-])"#,
-                query.query.replace('"', r#"\""#),
-                query.candidate_pool_size.unwrap_or(200)
-            )
-        };
-
-        let candidates = self.search_commands(query).await?;
-        let info = SearchDebugInfo {
-            backend: "mongodb".to_string(),
-            raw_query,
-            candidates_found: candidates.len(),
-        };
-        Ok((candidates, info))
+        let results = self.pipeline_search(&ctx).await?;
+        Ok(results
+            .into_iter()
+            .map(|r| Recommendation {
+                command: r.command,
+                score: r.total_score,
+                score_breakdown: r.breakdown,
+                repo: r.repo,
+                timestamp: Some(r.timestamp),
+            })
+            .collect())
     }
 
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError> {

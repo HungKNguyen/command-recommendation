@@ -1,7 +1,8 @@
 pub mod mongodb;
 pub mod sqlite;
 
-use crate::types::{Command, CommandCandidate, SearchDebugInfo, SearchQuery};
+use crate::config::ScoringWeights;
+use crate::types::{Command, Recommendation, SearchQuery};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -49,9 +50,15 @@ pub trait HistoryStore: Send + Sync {
     /// Save a captured command to the store.
     async fn save_command(&self, command: &Command) -> Result<(), StorageError>;
 
-    /// Search for commands matching the given query.
-    /// Returns candidates with full command metadata and raw backend scores.
-    async fn search_commands(&self, query: &SearchQuery) -> Result<Vec<CommandCandidate>, StorageError>;
+    /// Produce ranked recommendations for a query. Each backend owns its full
+    /// scoring strategy: SQLite retrieves candidates and ranks them in Rust
+    /// (`score_candidates`), while MongoDB runs the in-database aggregation
+    /// pipeline (`scoring::pipeline`). Results are truncated to `query.limit`.
+    async fn recommend(
+        &self,
+        query: &SearchQuery,
+        weights: &ScoringWeights,
+    ) -> Result<Vec<Recommendation>, StorageError>;
 
     /// Get all commands for a given session, ordered by timestamp.
     async fn get_session_history(&self, session_id: &str) -> Result<Vec<Command>, StorageError>;
@@ -138,20 +145,4 @@ pub trait HistoryStore: Send + Sync {
         half_life_hours: f64,
         floor: f64,
     ) -> Result<u64, StorageError>;
-
-    /// Search with debug info — returns candidates plus metadata about the
-    /// query that was sent to the database. Used by the demo/debug UI.
-    /// Default implementation delegates to `search_commands()` with minimal debug info.
-    async fn search_commands_debug(
-        &self,
-        query: &SearchQuery,
-    ) -> Result<(Vec<CommandCandidate>, SearchDebugInfo), StorageError> {
-        let candidates = self.search_commands(query).await?;
-        let info = SearchDebugInfo {
-            backend: "unknown".to_string(),
-            raw_query: String::new(),
-            candidates_found: candidates.len(),
-        };
-        Ok((candidates, info))
-    }
 }

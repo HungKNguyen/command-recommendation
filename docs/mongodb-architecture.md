@@ -1,14 +1,21 @@
 # MongoDB Architecture: Vector Search & Aggregation Pipeline
 
-Technical documentation for the command-rec recommendation engine's MongoDB implementation, covering system architecture, data schema, Vector Search for similarity search, and Aggregation Pipeline for collaborative filtering and scoring.
+Technical documentation for the command-rec recommendation engine's MongoDB implementation, covering system architecture, data schema, Vector Search for semantic retrieval, and the Aggregation Pipeline that computes the full scoring model in the database.
+
+> **Scope of this document.** The engine has two distinct, non-overlapping scoring backends — there is **no `mongo-pipeline` feature flag**:
+>
+> - **SQLite → Rust scoring**: SQLite retrieves candidates (FTS5 + optional sqlite-vec), then `scoring/mod.rs::score_candidates` ranks them in Rust.
+> - **MongoDB → aggregation pipeline**: `scoring/pipeline.rs` retrieves **and** scores inside a single MongoDB aggregation — hybrid `$search` + `$unionWith($vectorSearch)` followed by the weighted signals and a 3-level Markov blend. This is the canonical MongoDB path (used by the daemon's `recommend()` and the demo's `/api/search-pipeline`).
+>
+> This document covers the MongoDB path. `$search`/`$vectorSearch` require the **mongot** Search component (MongoDB Community 8.2+ Search, public preview, Linux/Docker). With `neural-embeddings` enabled, a 384-dim embedding is stored per command and the `$vectorSearch` branch is added; without it, the pipeline runs `$search`-only. A one-command local stack lives in [`docker/`](../docker/README.md).
 
 ---
 
-## 1. MVP & System Architecture
+## 1. System Architecture
 
 ### Overview
 
-command-rec is a context-aware terminal command recommendation engine. It captures every shell command with metadata, then uses a multi-signal scoring system to recommend the most relevant next command.
+command-rec is a context-aware terminal command recommendation engine. It captures every shell command with metadata, then uses a multi-signal scoring model to recommend the most relevant next command.
 
 ```
 Shell Plugin (zsh/bash/fish)
@@ -21,10 +28,20 @@ MongoDB (commands + transitions collections)
 ### Request Flow
 
 1. **Capture**: Shell plugin sends each executed command to the daemon via UNIX socket with metadata (command text, cwd, repo, timestamp, exit code, session ID).
-2. **Storage**: Daemon inserts into `commands` collection. If `neural-embeddings` feature is enabled, a 384-dimensional sentence embedding is computed and stored alongside the command.
-3. **Transition Recording**: Daemon tracks command sequences per session. When command B follows command A in the same session, it upserts `{from: A, to: B, count++}` in the `transitions` collection.
-4. **Search**: When the user opens the search overlay or types a prefix (ghost text), the daemon builds a MongoDB aggregation pipeline that retrieves and scores candidates in a single round-trip.
+2. **Storage**: Daemon inserts into the `commands` collection. With `neural-embeddings` enabled, a 384-dimensional sentence embedding is computed at insert time and stored in the `embedding` field of the same document.
+3. **Transition Recording**: The daemon tracks command sequences per session. When command B follows command A in the same session, it upserts `{repo, cwd, from_command: A, to_command: B}` in the `transitions` collection, incrementing `count` and stamping `last_seen`.
+4. **Search**: When the user opens the search overlay, types a prefix (ghost text), or finishes a command (predict-next), the daemon builds a MongoDB aggregation pipeline that retrieves **and scores** candidates in a single round-trip.
 5. **Response**: Scored results are returned to the shell plugin for display.
+
+### Interaction Modes
+
+The engine exposes three modes, each with its own scoring-weight profile (see §4):
+
+| Mode             | Trigger                   | Query shape             |
+| ---------------- | ------------------------- | ----------------------- |
+| `search_overlay` | Ctrl-G overlay            | user-typed text         |
+| `ghost_text`     | inline prefix completion  | user-typed prefix       |
+| `predict_next`   | after a command completes | empty (recent + Markov) |
 
 ### Architecture Diagram
 
@@ -34,9 +51,9 @@ MongoDB (commands + transitions collections)
 │  (zsh/bash/fish) │────▶│                                      │
 │                  │◀────│  ┌──────────┐  ┌──────────────────┐  │
 │  Captures:       │     │  │ Embedder │  │  Pipeline Builder│  │
-│  - command text  │     │  │(MiniLM)  │  │  (7 signals)     │  │
-│  - cwd, repo     │     │  └────┬─────┘  └────────┬─────────┘  │
-│  - exit code     │     │       │                 │            │
+│  - command text  │     │  │(MiniLM)  │  │  (6 signals +    │  │
+│  - cwd, repo     │     │  └────┬─────┘  │  recency mult.)  │  │
+│  - exit code     │     │       │        └────────┬─────────┘  │
 │  - session ID    │     └───────┼─────────────────┼────────────┘
 │  - timestamp     │             │                 │
 └──────────────────┘             ▼                 ▼
@@ -44,19 +61,20 @@ MongoDB (commands + transitions collections)
                         │            MongoDB                  │
                         │                                     │
                         │  commands collection                │
-                        │  ├─ Text Index ($text search)       │
+                        │  ├─ Search Index ($search, mongot)  │
                         │  └─ Vector Search Index (cosine)    │
                         │                                     │
                         │  transitions collection             │
-                        │  └─ Unique compound index           │
-                        │     (repo, cwd, from_command,       │
-                        │      to_command)                    │
+                        │  ├─ Unique compound index           │
+                        │  │   (repo, cwd, from_command,      │
+                        │  │    to_command)                   │
+                        │  └─ last_seen index (decay pruning) │
                         └─────────────────────────────────────┘
 ```
 
 ---
 
-## 2. Data Schema & MongoDB Data Architecture
+## 2. Data Schema
 
 ### `commands` Collection
 
@@ -71,19 +89,21 @@ Each document represents a single executed shell command:
   "timestamp": ISODate("2026-05-20T14:30:00Z"),
   "exit_code": 0,
   "session_id": "a1b2c3d4-e5f6-...",
-  "embedding": [0.0234, -0.0891, 0.0412, ...]  // 384-dim float array (optional)
+  "embedding": [0.0234, -0.0891, 0.0412, ...]  // 384-dim float array (with neural-embeddings)
 }
 ```
 
-| Field        | Type           | Description                                                                |
-| ------------ | -------------- | -------------------------------------------------------------------------- |
-| `command`    | string         | The full command text as entered by the user                               |
-| `cwd`        | string         | Working directory when the command was executed                            |
-| `repo`       | string / null  | Git repository root, or null if not in a repo                              |
-| `timestamp`  | ISODate        | When the command was executed                                              |
-| `exit_code`  | int32          | Exit code (0 = success)                                                    |
-| `session_id` | string         | UUID identifying the shell session                                         |
-| `embedding`  | array of float | 384-dimensional sentence embedding (only with `neural-embeddings` feature) |
+| Field        | Type            | Description                                                                         |
+| ------------ | --------------- | ----------------------------------------------------------------------------------- |
+| `command`    | string          | The full command text as entered by the user                                        |
+| `cwd`        | string          | Working directory when the command was executed                                     |
+| `repo`       | string / null   | Git repository root, or null if not in a repo                                       |
+| `timestamp`  | ISODate         | When the command was executed                                                       |
+| `exit_code`  | int32           | Exit code (0 = success)                                                             |
+| `session_id` | string          | UUID identifying the shell session                                                  |
+| `embedding`  | array of double | 384-dimensional sentence embedding, stored only when `neural-embeddings` is enabled |
+
+Embeddings are stored as BSON doubles (`f32` cast to `f64` at insert time).
 
 ### `transitions` Collection
 
@@ -96,35 +116,44 @@ Each document represents an observed command sequence (Markov chain transition),
   "cwd": "/Users/admin/projects/my-app/frontend",
   "from_command": "npm install",
   "to_command": "npm run dev",
-  "count": 15
+  "count": 15,
+  "last_seen": ISODate("2026-05-29T09:12:00Z")
 }
 ```
 
-| Field          | Type   | Description                                         |
-| -------------- | ------ | --------------------------------------------------- |
-| `repo`         | string | Git repository where the transition was observed    |
-| `cwd`          | string | Working directory where the transition was observed |
-| `from_command` | string | The command that was executed first                 |
-| `to_command`   | string | The command that followed                           |
-| `count`        | int64  | Number of times this transition was observed        |
+| Field          | Type    | Description                                                           |
+| -------------- | ------- | --------------------------------------------------------------------- |
+| `repo`         | string  | Git repository where the transition was observed                      |
+| `cwd`          | string  | Working directory where the transition was observed                   |
+| `from_command` | string  | The command that was executed first                                   |
+| `to_command`   | string  | The command that followed                                             |
+| `count`        | int64   | Number of times this transition was observed                          |
+| `last_seen`    | ISODate | Last time this transition was observed; drives decay-weighted pruning |
 
-Transitions are scoped to `(repo, cwd)` for directory-specific workflow patterns. The scoring engine queries all transitions for a `(repo, from_command)` pair and uses **Bayesian blending** to combine cwd-specific and repo-level probabilities: `α × P(cwd) + (1-α) × P(repo)` where `α = cwd_total / repo_total`. This means a new directory gracefully falls back to repo-level patterns, while an established directory uses its own specific data.
+Transitions are scoped to `(repo, cwd)` so directory-specific workflows can be distinguished. The aggregation pipeline reads all transitions for a `from_command` (across repos) and blends cwd → repo → global probabilities (see §4, Markov stage).
 
 ### Indexes
 
-**commands collection:**
+**commands collection** — `ensure_indexes` creates the plain query-optimization indexes:
 
 ```javascript
-// Text search index (for $text queries)
-{ "command": "text" }
-
-// Query optimization indexes
 { "repo": 1 }
 { "cwd": 1 }
 { "timestamp": -1 }
 { "session_id": 1 }
+```
 
-// Vector search index (for $vectorSearch, requires MongoDB 8.2+)
+The two **Search indexes** are _not_ created by `ensure_indexes` — they are `mongot` search indexes created out-of-band (via `createSearchIndex` / `mongosh` / Atlas UI; the `docker/` stack creates both automatically), and require MongoDB 8.2+ Search or Atlas:
+
+```javascript
+// Full-text search index (powers the $search retrieval branch)
+{
+  "name": "command_search",
+  "type": "search",
+  "definition": { "mappings": { "dynamic": false, "fields": { "command": { "type": "string" } } } }
+}
+
+// Vector search index (powers the $vectorSearch branch)
 {
   "name": "embedding_index",
   "type": "vectorSearch",
@@ -139,7 +168,7 @@ Transitions are scoped to `(repo, cwd)` for directory-specific workflow patterns
 }
 ```
 
-**transitions collection:**
+**transitions collection** — created automatically by `ensure_indexes`:
 
 ```javascript
 // Unique constraint for upsert (prevents duplicates, scoped to repo + cwd)
@@ -147,86 +176,95 @@ Transitions are scoped to `(repo, cwd)` for directory-specific workflow patterns
 
 // Query index for transition lookups (returns all cwds for blending)
 { "repo": 1, "from_command": 1 }
+
+// Supports decay-weighted transition pruning
+{ "last_seen": 1 }
 ```
 
-### Data Volume
+### Transition Upserts
 
-Default retention: 50,000 commands max, 365 days max age. Automatic pruning runs every 24 hours. A typical developer generates ~100-300 commands per day, so 50k commands covers ~6-12 months of history.
+`record_transition` performs an atomic upsert that increments the count and refreshes `last_seen`:
+
+```javascript
+db.transitions.updateOne(
+  { repo, cwd, from_command, to_command },
+  {
+    $inc: { count: 1 },
+    $set: { last_seen: <now> },
+    $setOnInsert: { repo, cwd, from_command, to_command }
+  },
+  { upsert: true }
+)
+```
+
+### Data Volume & Retention
+
+Defaults (configurable under `[retention]`):
+
+| Knob                   | Default | Meaning                                      |
+| ---------------------- | ------- | -------------------------------------------- |
+| `max_commands`         | 50,000  | Max stored commands; oldest pruned past this |
+| `max_age_days`         | 365     | Commands older than this are pruned          |
+| `prune_interval_hours` | 24      | How often the daemon runs the prune task     |
+| `max_transitions`      | 50,000  | Max unique Markov edges retained             |
+
+A typical developer generates ~100–300 commands per day, so 50k commands covers roughly 6–12 months of history.
+
+Command pruning runs in three phases: age-based delete, count-based delete (oldest first), then cleanup of orphaned transitions whose endpoints no longer exist. Transition pruning is **decay-weighted**: when the edge count exceeds `max_transitions`, the weakest edges by `count × max(floor, exp(-Δt·ln2 / half_life))` are evicted, where `half_life` is taken from the `search_overlay` recency half-life.
 
 ---
 
-## 3. Vector Search for Similarity Search
+## 3. Vector Search for Semantic Retrieval
 
 ### Why Vector Search?
 
-Text search (`$text`) matches on exact tokens — searching for "start containers" won't find "docker compose up". Vector Search uses sentence embeddings to find commands by **semantic meaning**, bridging the vocabulary gap between how users think and how commands are written.
+Full-text search (`$search`) matches on tokens — searching for "start containers" won't find "docker compose up". Vector Search uses sentence embeddings to find commands by **semantic meaning**, bridging the vocabulary gap between how users think and how commands are written. The pipeline runs both and merges them (hybrid search).
 
 ### Embedding Model
 
 - **Model**: `sentence-transformers/all-MiniLM-L6-v2`
-- **Dimensions**: 384
+- **Dimensions**: 384 (`SentenceEmbedder::EMBEDDING_DIM`)
 - **Similarity metric**: Cosine
 - **Framework**: Candle (pure Rust inference, no Python/ONNX runtime)
-- **Inference latency**: ~3-6ms per query on Apple Silicon (with Accelerate)
+- **Inference**: single-digit milliseconds per query on Apple Silicon with the `accelerate` feature
 
 ### How It Works
 
-**At command capture time**: When a command is stored, its text is embedded into a 384-dimensional vector and stored in the `embedding` field:
+**At command capture time**: when a command is stored, its text is embedded into a 384-dimensional vector and stored in the `embedding` field of the same document:
 
 ```rust
-// Simplified from mongodb_store.rs
-let embedding = embedder.embed(&command.command)?;  // Vec<f32>, len 384
-let bson_embedding: Vec<Bson> = embedding.iter()
-    .map(|v| Bson::Double(*v as f64))
-    .collect();
-doc.insert("embedding", bson_embedding);
-```
-
-**At search time**: The query text is embedded, then `$vectorSearch` finds the nearest stored commands:
-
-```javascript
-// MongoDB aggregation pipeline — first stage
-{
-  "$vectorSearch": {
-    "index": "embedding_index",
-    "path": "embedding",
-    "queryVector": [0.0234, -0.0891, ...],  // 384 floats
-    "numCandidates": 2000,   // ANN candidate pool
-    "limit": 200             // return top 200
-  }
+// Simplified from storage/mongodb.rs (command_to_doc)
+match embedder.embed(&command.command) {
+    Ok(embedding) => {
+        let embedding_bson: Vec<Bson> =
+            embedding.into_iter().map(|v| Bson::Double(v as f64)).collect();
+        doc.insert("embedding", embedding_bson);
+    }
+    Err(e) => tracing::warn!("Failed to generate embedding for command: {e}"),
 }
 ```
 
-### Vector Search Pipeline (complete)
+**At search time**: the query text is embedded, then `$vectorSearch` finds the nearest stored commands. The candidate pool is `limit × 10`:
 
 ```javascript
+// storage/mongodb.rs :: vector_search
 db.commands.aggregate([
-  // Stage 1: Approximate nearest neighbor search via vector index
   {
     $vectorSearch: {
       index: "embedding_index",
       path: "embedding",
-      queryVector: [
-        /* 384-dim query embedding */
-      ],
-      numCandidates: 2000,
-      limit: 200,
-    },
+      queryVector: [ /* 384-dim query embedding */ ],
+      numCandidates: <limit * 10>,   // ANN candidate pool
+      limit: <limit>
+    }
   },
-  // Stage 2: Extract the cosine similarity score
-  {
-    $addFields: {
-      embedding_similarity: { $meta: "vectorSearchScore" },
-    },
-  },
-  // Stage 3: Limit to candidate pool
-  {
-    $limit: 200,
-  },
+  // Extract the cosine similarity score
+  { $addFields: { vector_score: { $meta: "vectorSearchScore" } } },
+  { $limit: <limit> }
 ]);
 ```
 
-The `vectorSearchScore` is a cosine similarity value between 0 and 1, where 1 means identical vectors. This score feeds into the multi-signal scoring pipeline as one of 7 signals.
+`vectorSearchScore` is a cosine similarity in `[0, 1]`, where 1 means identical vectors. The store maps it onto the candidate's `embedding_similarity` raw score.
 
 ### Example: Semantic Search
 
@@ -236,169 +274,177 @@ The `vectorSearchScore` is a cosine similarity value between 0 and 1, where 1 me
 | "compile the project" | (nothing)         | `cargo build --release` (similarity: 0.68)        |
 | "check git changes"   | (nothing)         | `git diff`, `git status` (similarity: 0.65, 0.63) |
 
+> **How it plugs in.** With `neural-embeddings`, the scoring pipeline (§4) runs `$vectorSearch` directly as a `$unionWith` sub-pipeline alongside the `$search` text branch, so `embedding_similarity` is populated before the weighted scoring stages — the vector signal genuinely contributes (weight `embedding_weight`). Without `neural-embeddings`, no query embedding is produced, the union is skipped, and the pipeline runs `$search`-only (the `embedding_similarity` term is `$ifNull`-ed to `0`).
+
 ---
 
-## 4. Aggregation Pipeline for Collaborative Filtering & Scoring
+## 4. Aggregation Pipeline for Scoring
 
-### The Scoring Problem
+### The Scoring Model
 
-Given a search query and context (current repo, cwd, previous command), rank candidate commands by relevance. The engine uses **7 weighted signals** combined into a final score:
+Given a query and context (current repo, cwd, previous command), the engine ranks candidates with **six weighted signals** summed into a `relevance` score, which is then scaled by a **recency multiplier**:
 
-| #   | Signal               | Weight | What it measures                                                     |
-| --- | -------------------- | ------ | -------------------------------------------------------------------- |
-| 1   | repo_match           | 3.0    | Was this command run in the same git repo?                           |
-| 2   | cwd_match            | 2.0    | Was it run in the same directory?                                    |
-| 3   | recency              | 1.5    | How recently was it run? (exponential decay)                         |
-| 4   | frequency            | 1.0    | How often is it run? (normalized)                                    |
-| 5   | fuzzy_match          | 1.5    | How well does the query match the command text?                      |
-| 6   | markov               | 2.5    | What usually follows the previous command? (collaborative filtering) |
-| 7   | embedding_similarity | 2.0    | Semantic similarity via Vector Search                                |
+```
+relevance = repo_match·w_repo + cwd_match·w_cwd + frequency_norm·w_freq
+          + fuzzy_match·w_fuzzy + markov·w_markov + embedding_similarity·w_emb
 
-### Complete Aggregation Pipeline
-
-The entire scoring computation runs as a **single MongoDB aggregation pipeline**. Below is the full pipeline for a text search query:
-
-#### Stage 1-2: Text Retrieval
-
-```javascript
-// Retrieve candidates via text search
-{ "$match": { "$text": { "$search": "cargo build" } } },
-
-// Capture text relevance score
-{ "$addFields": { "text_score": { "$meta": "textScore" } } },
+total     = relevance × max(recency_floor, exp(-Δt_hours · ln2 / half_life))
 ```
 
-#### Stage 3-6: Deduplication & Grouping
+Recency is **not** a weighted addend — it is a global multiplier on `relevance`. A half-life of `0` disables decay (multiplier is always `1.0`); `recency_floor` keeps deeply-relevant-but-stale commands from collapsing to zero.
+
+### Weight Profiles
+
+There is no single weight set. Each interaction mode has an independent profile under `[scoring.<mode>]`. Defaults:
+
+| Signal                    | search_overlay | ghost_text | predict_next |
+| ------------------------- | -------------- | ---------- | ------------ |
+| `repo_weight`             | 1.0            | 2.0        | 2.0          |
+| `cwd_weight`              | 1.0            | 2.0        | 2.0          |
+| `frequency_weight`        | 1.0            | 1.0        | 0.5          |
+| `fuzzy_match_weight`      | 4.0            | 2.0        | 0.0          |
+| `markov_weight`           | 1.0            | 1.5        | 4.0          |
+| `embedding_weight`        | 3.0            | 0.0        | 0.0          |
+| `recency_half_life_hours` | 720 (30d)      | 168 (1w)   | 336 (2w)     |
+| `recency_floor`           | 0.1            | 0.1        | 0.1          |
+| `candidate_pool_size`     | 200            | 200        | 200          |
+
+Notes:
+
+- `search_overlay` leans on **fuzzy match** (4.0) and **embedding** (3.0) — "find what I mean".
+- `ghost_text` leans on **context** (repo/cwd 2.0) with a sharp 1-week half-life — "what I'm doing right now".
+- `predict_next` leans on **Markov** (4.0), drops fuzzy entirely, and always runs with an empty query — "what usually comes next".
+
+### Pipeline Structure
+
+The scoring computation runs as a **single aggregation pipeline** built in `scoring/pipeline.rs`. It has a retrieval prefix (which differs for text vs. empty queries) followed by a shared scoring suffix.
+
+#### Stage 1–6: Hybrid Retrieval + Deduplication (text query)
+
+The text branch retrieves via Atlas-style `$search` (mongot), groups by command for frequency, and limits to the candidate pool:
 
 ```javascript
-// Sort by recency for $group to pick latest occurrence
+// build_text_pipeline — $search branch
+{ "$search": { "index": "command_search", "text": { "query": "cargo build", "path": "command" } } },
+{ "$addFields": { "text_score": { "$meta": "searchScore" } } },
 { "$sort": { "timestamp": -1 } },
-
-// Group by command text — count frequency, keep most recent doc
-{ "$group": {
-    "_id": "$command",
-    "command": { "$first": "$command" },
-    "cwd": { "$first": "$cwd" },
-    "repo": { "$first": "$repo" },
-    "timestamp": { "$first": "$timestamp" },
-    "exit_code": { "$first": "$exit_code" },
-    "session_id": { "$first": "$session_id" },
-    "text_score": { "$max": "$text_score" },
-    "frequency": { "$sum": 1 }
-} },
-
-// Sort by text relevance, limit to candidate pool
+{ "$group": { "_id": "$command", "command": { "$first": "$command" }, /* cwd/repo/timestamp/… */
+    "text_score": { "$max": "$text_score" }, "frequency": { "$sum": 1 } } },
 { "$sort": { "text_score": -1 } },
-{ "$limit": 200 },
+{ "$limit": 200 },   // candidate_pool_size
+```
+
+When `neural-embeddings` is on, a `$unionWith` adds a **vector branch** whose sub-pipeline *starts with* `$vectorSearch` (a required first stage), then a post-union `$group` merges the two branches by command (max `text_score` / `embedding_similarity` / `frequency`):
+
+```javascript
+{ "$unionWith": { "coll": "commands", "pipeline": [
+    { "$vectorSearch": { "index": "embedding_index", "path": "embedding",
+        "queryVector": [ /* 384-dim query embedding */ ],
+        "numCandidates": 2000, "limit": 200 } },
+    { "$addFields": { "embedding_similarity": { "$meta": "vectorSearchScore" } } },
+    { "$sort": { "timestamp": -1 } },
+    { "$group": { "_id": "$command", /* …first fields… */
+        "embedding_similarity": { "$max": "$embedding_similarity" }, "frequency": { "$sum": 1 } } }
+] } },
+// Merge branches: missing score fields are null → ignored by $max
+{ "$group": { "_id": "$command", /* …first fields… */
+    "text_score": { "$max": "$text_score" },
+    "embedding_similarity": { "$max": "$embedding_similarity" },
+    "frequency": { "$max": "$frequency" } } },
+```
+
+For an **empty query** (`predict_next`, or an empty overlay), `build_recent_pipeline` skips `$search`/the vector union entirely and instead sorts by `timestamp` descending, groups by command, and limits to the candidate pool — surfacing recent unique commands (no `mongot` needed).
+
+##### Markov-seed union
+
+Whenever a `previous_command` is present, **both** retrieval paths append a `$unionWith` on the `transitions` collection that injects the Markov successors of that command into the candidate pool, hydrated from `commands`. This mirrors SQLite's `markov_candidates` seed-and-merge: a strongly-predicted next command can then surface and win even if text/recency retrieval would never have found it (e.g. a deterministic follow-up that has aged out of the recent window). A post-union `$group` merges by command (`$max` on frequency, so a candidate present in both branches isn't double-counted); successors with no matching `commands` row are dropped, exactly like SQLite's hydrate-by-text.
+
+```javascript
+{ "$unionWith": { "coll": "transitions", "pipeline": [
+    { "$match": { "from_command": "git add ." } },
+    { "$group": { "_id": "$to_command" } },                 // distinct successors
+    { "$lookup": { "from": "commands", "localField": "_id",
+        "foreignField": "command", "as": "cmd" } },
+    { "$unwind": "$cmd" }, { "$replaceWith": "$cmd" },       // hydrate; drop unknown
+    { "$sort": { "timestamp": -1 } },
+    { "$group": { "_id": "$command", /* …first metadata… */ "frequency": { "$sum": 1 } } }
+] } },
 ```
 
 #### Stage 7: Frequency Normalization
 
 ```javascript
-// Compute max frequency across all candidates in one pass
 { "$setWindowFields": {
-    "output": {
-      "max_frequency": { "$max": "$frequency" }
-    }
+    "output": { "max_frequency": { "$max": "$frequency" } }
 } },
 ```
 
-#### Stage 8: Context Signals (repo_match, cwd_match, recency, fuzzy_match)
+#### Stage 8: Context Signals (repo_match, cwd_match, recency_factor, frequency_norm, fuzzy_match)
 
 ```javascript
 { "$addFields": {
-    // Signal 1: Binary repo match
+    // Binary repo match (compared against the current repo, or null)
     "repo_match": {
-      "$cond": {
-        "if": { "$eq": ["$repo", "my-project"] },
-        "then": 1.0,
-        "else": 0.0
-      }
+      "$cond": { "if": { "$eq": ["$repo", "my-project"] }, "then": 1.0, "else": 0.0 }
     },
 
-    // Signal 2: Binary cwd match
+    // Binary cwd match
     "cwd_match": {
-      "$cond": {
-        "if": { "$eq": ["$cwd", "/Users/admin/projects/my-project"] },
-        "then": 1.0,
-        "else": 0.0
-      }
+      "$cond": { "if": { "$eq": ["$cwd", "/Users/admin/projects/my-project"] }, "then": 1.0, "else": 0.0 }
     },
 
-    // Signal 3: Recency — exponential decay with 24h half-life
-    // Formula: exp(-hours_ago * ln(2) / 24)
-    "recency": {
-      "$exp": {
-        "$multiply": [
-          -1.0,
-          0.02888,  // ln(2) / 24
-          { "$divide": [
-            { "$subtract": [1716220200000, { "$toLong": "$timestamp" }] },
-            3600000   // milliseconds per hour
-          ] }
-        ]
-      }
+    // Recency MULTIPLIER: max(floor, exp(-hours_ago · ln2 / half_life))
+    // decay_rate = ln2 / half_life  (e.g. ln2/720 for search_overlay)
+    "recency_factor": {
+      "$max": [
+        0.1,  // recency_floor
+        { "$exp": { "$multiply": [
+            -1.0,
+            <decay_rate>,
+            { "$divide": [
+                { "$subtract": [<now_ms>, { "$toLong": "$timestamp" }] },
+                3600000   // ms per hour
+            ] }
+        ] } }
+      ]
     },
 
-    // Signal 4: Normalized frequency
+    // Normalized frequency
     "frequency_norm": {
       "$divide": ["$frequency", { "$max": ["$max_frequency", 1] }]
     },
 
-    // Signal 5: Fuzzy text match (word-prefix overlap algorithm)
+    // Fuzzy text match (word-prefix-overlap algorithm)
     "fuzzy_match": {
       "$let": {
-        "vars": {
-          "ql": "cargo build",
-          "cl": { "$toLower": "$command" }
-        },
+        "vars": { "ql": "cargo build", "cl": { "$toLower": "$command" } },
         "in": {
           "$cond": {
-            // Case 1: Exact substring match → high score
+            // Case 1: query is a substring → high score scaled by coverage
             "if": { "$gte": [{ "$indexOfCP": ["$$cl", "$$ql"] }, 0] },
-            "then": {
-              "$min": [1.0, { "$add": [0.5, { "$multiply": [0.5,
+            "then": { "$min": [1.0, { "$add": [0.5, { "$multiply": [0.5,
                 { "$divide": [
-                  { "$strLenCP": "$$ql" },
-                  { "$max": [{ "$strLenCP": "$$cl" }, 1] }
+                    { "$strLenCP": "$$ql" },
+                    { "$max": [{ "$strLenCP": "$$cl" }, 1] }
                 ] }
-              ] }] }]
-            },
-            // Case 2: Word-level prefix overlap
+            ] }] }] },
+            // Case 2: fraction of query words that prefix-match a command word
             "else": {
               "$let": {
-                "vars": {
-                  "qw": { "$split": ["$$ql", " "] },
-                  "cw": { "$split": ["$$cl", " "] }
-                },
-                "in": {
-                  "$divide": [
-                    { "$size": {
-                      "$filter": {
-                        "input": "$$qw",
-                        "as": "q",
-                        "cond": {
-                          "$gt": [
-                            { "$size": {
-                              "$filter": {
-                                "input": "$$cw",
-                                "as": "c",
-                                "cond": { "$or": [
-                                  // command word starts with query word
-                                  { "$eq": [{ "$indexOfCP": ["$$c", "$$q"] }, 0] },
-                                  // query word starts with command word
-                                  { "$eq": [{ "$indexOfCP": ["$$q", "$$c"] }, 0] }
-                                ] }
-                              }
-                            } },
-                            0
-                          ]
-                        }
-                      }
-                    } },
+                "vars": { "qw": { "$split": ["$$ql", " "] }, "cw": { "$split": ["$$cl", " "] } },
+                "in": { "$divide": [
+                    { "$size": { "$filter": {
+                        "input": "$$qw", "as": "q",
+                        "cond": { "$gt": [{ "$size": { "$filter": {
+                            "input": "$$cw", "as": "c",
+                            "cond": { "$or": [
+                                { "$eq": [{ "$indexOfCP": ["$$c", "$$q"] }, 0] },
+                                { "$eq": [{ "$indexOfCP": ["$$q", "$$c"] }, 0] }
+                            ] }
+                        } } }, 0] }
+                    } } },
                     { "$max": [{ "$size": "$$qw" }, 1] }
-                  ]
-                }
+                ] }
               }
             }
           }
@@ -408,85 +454,72 @@ The entire scoring computation runs as a **single MongoDB aggregation pipeline**
 } },
 ```
 
-#### Stage 9: Collaborative Filtering via $lookup (Markov Chain)
+When the query is empty, `fuzzy_match` is set to `0.0` directly (no `$let`).
 
-This is the **collaborative filtering** signal — "users who ran command A next ran command B". The `transitions` collection stores observed command sequences. A `$lookup` joins this data per candidate:
+#### Stage 9: Markov via $lookup (collaborative filtering)
+
+This is the **collaborative filtering** signal — "after the previous command, this is what usually comes next". When a `previous_command` is present, a single `$lookup` pulls **every** transition for that `from_command` across **all repos** (the global set ⊇ repo set ⊇ cwd set), so all three levels can be derived from one array — note the match is on `from_command` only (no repo filter), backed by the `{ from_command: 1 }` index:
 
 ```javascript
-// Lookup: does this candidate appear as a "next command" after the previous command?
 { "$lookup": {
     "from": "transitions",
-    "let": { "cmd": "$command" },
     "pipeline": [
-      { "$match": { "$expr": { "$and": [
-        { "$eq": ["$repo", "my-project"] },
-        { "$eq": ["$from_command", "git add ."] },  // previous command
-        { "$eq": ["$to_command", "$$cmd"] }
-      ] } } }
+      { "$match": { "from_command": "git add ." } }   // previous command, all repos/cwds
     ],
-    "as": "transition_match"
-} },
-
-// Compute transition probability: count / total_transitions
-{ "$addFields": {
-    "markov": {
-      "$cond": {
-        "if": { "$gt": [{ "$size": "$transition_match" }, 0] },
-        "then": {
-          "$divide": [
-            { "$arrayElemAt": ["$transition_match.count", 0] },
-            45    // total transitions from "git add ." (pre-fetched)
-          ]
-        },
-        "else": 0.0
-      }
-    }
+    "as": "txns"
 } },
 ```
 
-The `total_transitions` denominator is pre-fetched with a small aggregation:
+A nested `$let` then computes a **3-level Bayesian blend** (cwd → repo → global, with exclusive priors), mirroring `scoring/mod.rs::markov_blend_score` bit-for-bit. Six base sums are taken over `txns`:
 
-```javascript
-db.transitions.aggregate([
-  { $match: { repo: "my-project", from_command: "git add ." } },
-  { $group: { _id: null, total: { $sum: "$count" } } },
-]);
-// Result: { "total": 45 }
+```
+repo_total  / repo_count    = Σ count (and Σ to candidate) where repo == current_repo
+cwd_total   / cwd_count      = … additionally where cwd == current_cwd
+global_total/ global_count   = Σ count (and Σ to candidate) over ALL repos
+
+# Level 1 (cwd → repo, prior = repo excluding cwd)
+α_cwd  = cwd_total / repo_total
+local  = α_cwd·(cwd_count/cwd_total) + (1−α_cwd)·((repo_count−cwd_count)/(repo_total−cwd_total))
+
+# Level 2 (repo → global, prior = global excluding repo)
+markov = global_total == 0 ? local
+       : (repo_total/global_total)·local
+         + (1 − repo_total/global_total)·((global_count−repo_count)/(global_total−repo_total))
 ```
 
-#### Stage 10: Weighted Score Computation
+A new directory leans on the repo estimate; a new **repo** (no local history) falls back to the pure global prior (`global_count/global_total`). When there is no `previous_command`, `markov` is `0.0`. This matches the SQLite/Rust scorer exactly — verified by `pipeline_markov_matches_rust_scorer`.
+
+#### Stage 10: Relevance + Recency Multiplier
 
 ```javascript
 { "$addFields": {
-    "total_score": {
-      "$add": [
-        { "$multiply": ["$repo_match", 3.0] },
-        { "$multiply": ["$cwd_match", 2.0] },
-        { "$multiply": ["$recency", 1.5] },
-        { "$multiply": ["$frequency_norm", 1.0] },
-        { "$multiply": ["$fuzzy_match", 1.5] },
-        { "$multiply": ["$markov", 2.5] },
-        { "$multiply": [
-          { "$ifNull": ["$embedding_similarity", 0.0] },
-          2.0
-        ] }
-      ]
-    },
+    "relevance": { "$add": [
+        { "$multiply": ["$repo_match", <w_repo>] },
+        { "$multiply": ["$cwd_match", <w_cwd>] },
+        { "$multiply": ["$frequency_norm", <w_freq>] },
+        { "$multiply": ["$fuzzy_match", <w_fuzzy>] },
+        { "$multiply": ["$markov", <w_markov>] },
+        { "$multiply": [{ "$ifNull": ["$embedding_similarity", 0.0] }, <w_emb>] }
+    ] }
+} },
+{ "$addFields": {
+    "total_score": { "$multiply": ["$relevance", "$recency_factor"] },
     "breakdown": {
-      "repo_match": { "$multiply": ["$repo_match", 3.0] },
-      "cwd_match": { "$multiply": ["$cwd_match", 2.0] },
-      "recency": { "$multiply": ["$recency", 1.5] },
-      "frequency": { "$multiply": ["$frequency_norm", 1.0] },
-      "fuzzy_match": { "$multiply": ["$fuzzy_match", 1.5] },
-      "markov": { "$multiply": ["$markov", 2.5] },
-      "embedding_similarity": { "$multiply": [
-        { "$ifNull": ["$embedding_similarity", 0.0] }, 2.0
-      ] }
+      "repo_match":           { "$multiply": ["$repo_match", <w_repo>] },
+      "cwd_match":            { "$multiply": ["$cwd_match", <w_cwd>] },
+      "frequency":            { "$multiply": ["$frequency_norm", <w_freq>] },
+      "fuzzy_match":          { "$multiply": ["$fuzzy_match", <w_fuzzy>] },
+      "markov":               { "$multiply": ["$markov", <w_markov>] },
+      "embedding_similarity": { "$multiply": [{ "$ifNull": ["$embedding_similarity", 0.0] }, <w_emb>] },
+      "relevance":            "$relevance",
+      "recency_factor":       "$recency_factor"
     }
 } },
 ```
 
-#### Stage 11-12: Final Sort & Projection
+(`<w_*>` are substituted from the active mode's weight profile at pipeline-build time.)
+
+#### Stage 11–12: Final Sort & Projection
 
 ```javascript
 { "$sort": { "total_score": -1 } },
@@ -504,48 +537,51 @@ db.transitions.aggregate([
 
 ### Scoring Example
 
-Query: "git" | Repo: my-project | CWD: /projects/my-project | Previous command: `git add .`
+Mode: `search_overlay` (weights: repo 1.0, cwd 1.0, freq 1.0, fuzzy 4.0, markov 1.0, embed 3.0; half-life 720h, floor 0.1).
+Query: `git` | Repo: `my-project` | CWD: `/projects/my-project` | Previous: `git add .`
 
-| Command                 | repo | cwd | recency | freq | fuzzy | markov | embed | **Total** |
-| ----------------------- | ---- | --- | ------- | ---- | ----- | ------ | ----- | --------- |
-| `git commit -m 'wip'`   | 3.0  | 2.0 | 1.35    | 0.6  | 0.97  | 1.67   | 0.0   | **9.59**  |
-| `git push`              | 3.0  | 2.0 | 1.20    | 0.5  | 0.75  | 0.0    | 0.0   | **7.45**  |
-| `git status`            | 3.0  | 0.0 | 0.90    | 1.0  | 0.75  | 0.83   | 0.0   | **6.48**  |
-| `git log --oneline -10` | 0.0  | 0.0 | 0.10    | 0.2  | 0.60  | 0.0    | 0.0   | **0.90**  |
+The `emb·3` column is `0` here because this example assumes no embedder (text-only `$search`); with `neural-embeddings`, the `$vectorSearch` branch populates `embedding_similarity` and that column carries weight. Values are illustrative.
 
-The strongest contributors: **repo_match** (3.0) ensures project-relevant commands rank first, **markov** (collaborative filtering) boosts `git commit` because it frequently follows `git add .`, and **cwd_match** (2.0) differentiates commands from the same directory vs. other directories in the same repo.
+| Command               | repo·1 | cwd·1 | freq·1 | fuzzy·4 | markov·1 | emb·3 | relevance | ×recency | **total** |
+| --------------------- | ------ | ----- | ------ | ------- | -------- | ----- | --------- | -------- | --------- |
+| `git commit -m 'wip'` | 1.0    | 1.0   | 0.6    | 2.32    | 0.67     | 0.0   | 5.59      | ×0.98    | **5.48**  |
+| `git status`          | 1.0    | 0.0   | 1.0    | 3.00    | 0.20     | 0.0   | 5.20      | ×0.95    | **4.94**  |
+| `git push`            | 1.0    | 1.0   | 0.5    | 2.40    | 0.0      | 0.0   | 4.90      | ×0.90    | **4.41**  |
+| `git log --oneline`   | 0.0    | 0.0   | 0.2    | 1.71    | 0.0      | 0.0   | 1.91      | ×0.30    | **0.57**  |
 
-### Hybrid Search: Text + Vector
+Key drivers: **fuzzy_match** dominates in this mode (weight 4.0), **repo/cwd match** keep project-local commands ahead, **markov** boosts `git commit` because it frequently follows `git add .`, and the **recency multiplier** discounts stale rows globally rather than as an additive term.
 
-When both text search and vector search are available, the engine runs **two parallel pipelines** and merges results:
+---
+
+## 5. Retrieval Paths Summary
+
+The MongoDB backend has two retrieval shapes, both feeding the same scoring suffix in a single round-trip:
 
 ```
-Pipeline 1: $text search → grouping → scoring → top 200
-Pipeline 2: $vectorSearch → scoring → top 200
-                    ↓
-            Merge by command text
-            (union, combine scores)
-                    ↓
-            Final sort by total_score
-                    ↓
-            Top 10 results
+Text query  → $search ─┐
+                       ├─ $unionWith($vectorSearch) [if neural] ─┐
+                       ┘   (vector branch omitted w/o embedder)  ├─ merge by command → score → top N
+                                $unionWith(transitions) [if prev]┘
+Empty query → recent scan (timestamp desc) → group/dedupe ─┐
+                                $unionWith(transitions) [if prev]┴─ merge by command → score → top N  (no mongot needed)
 ```
 
-If the same command appears in both pipelines, their scores are combined — the text path contributes `text_score` and `frequency`, while the vector path contributes `embedding_similarity`.
+Both compute the full weighted score (six signals + recency multiplier + 3-level Markov) inside MongoDB. When a `previous_command` is present, both paths also seed the pool with that command's Markov successors (`$unionWith` on `transitions`), so a predicted next command surfaces even if retrieval missed it — parity with the SQLite path. The text path requires `mongot`; the empty-query and Markov-seed paths do not.
 
 ---
 
 ## Summary of MongoDB Features Used
 
-| MongoDB Feature                   | Usage in command-rec                                                                            |
-| --------------------------------- | ----------------------------------------------------------------------------------------------- |
-| **$vectorSearch**                 | Semantic similarity search — find commands by intent ("start containers" → `docker compose up`) |
-| **$text / Text Index**            | Token-based text search for direct command matching                                             |
-| **$lookup**                       | Cross-collection join for collaborative filtering (Markov chain transitions)                    |
-| **$group + $sum**                 | Frequency counting (how often each command was run)                                             |
-| **$setWindowFields**              | Frequency normalization across the candidate set                                                |
-| **$exp**                          | Exponential decay for recency scoring                                                           |
-| **$split + $filter + $indexOfCP** | Word-level fuzzy text matching entirely in aggregation                                          |
-| **$addFields**                    | Computing all scoring signals in a single pipeline pass                                         |
-| **Upsert ($inc + $setOnInsert)**  | Atomic transition count updates                                                                 |
-| **Unique compound index**         | Deduplication of transition records                                                             |
+| MongoDB Feature                         | Usage in command-rec                                                                               |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **$search (mongot)**                    | Full-text retrieval (the text branch of the hybrid pipeline)                                       |
+| **$vectorSearch (mongot)**              | Semantic retrieval — find commands by intent ("start containers" → `docker compose up`)            |
+| **$unionWith**                          | Merge the `$search` and `$vectorSearch` branches into one hybrid candidate set                     |
+| **$lookup**                             | Cross-collection join for collaborative filtering (Markov transitions, 3-level cwd→repo→global)    |
+| **$group + $sum**                       | Frequency counting and command deduplication                                                       |
+| **$setWindowFields**                    | Frequency normalization across the candidate set                                                   |
+| **$exp / $max**                         | Recency decay multiplier with a floor                                                              |
+| **$split + $filter + $indexOfCP**       | Word-level fuzzy text matching entirely in aggregation                                             |
+| **$addFields**                          | Computing all scoring signals in a single pipeline pass                                            |
+| **Upsert ($inc + $set + $setOnInsert)** | Atomic transition count + `last_seen` updates                                                      |
+| **Unique compound index**               | Deduplication of transition records                                                                |

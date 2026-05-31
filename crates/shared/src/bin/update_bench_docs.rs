@@ -32,17 +32,12 @@ const CELLS: &[(&str, &str)] = &[
     ("sqlite.miss.10k",        "fts5_search/q=fts5_miss/10000"),
     ("sqlite.miss.50k",        "fts5_search/q=fts5_miss/50000"),
 
-    // Search latency — MongoDB
-    ("mongo.single_word", "mongodb/search_q=single_word_5000"),
-    ("mongo.multi_word",  "mongodb/search_q=multi_word_5000"),
-    ("mongo.empty",       "mongodb/search_empty_query_5000"),
-    ("mongo.miss",        "mongodb/search_q=fts5_miss_5000"),
-
-    // Search latency — MongoDB pipeline scoring
-    ("mongo_pipeline.single_word", "mongo_pipeline/search_q=single_word_5000"),
-    ("mongo_pipeline.multi_word",  "mongo_pipeline/search_q=multi_word_5000"),
-    ("mongo_pipeline.empty",       "mongo_pipeline/search_empty_query_5000"),
-    ("mongo_pipeline.miss",        "mongo_pipeline/search_q=fts5_miss_5000"),
+    // Search latency — MongoDB (the in-database aggregation pipeline; MongoDB
+    // always scores via `pipeline_search`, so these are the canonical numbers).
+    ("mongo.single_word", "mongo_pipeline/search_q=single_word_5000"),
+    ("mongo.multi_word",  "mongo_pipeline/search_q=multi_word_5000"),
+    ("mongo.empty",       "mongo_pipeline/search_empty_query_5000"),
+    ("mongo.miss",        "mongo_pipeline/search_q=fts5_miss_5000"),
 
     // Writes
     ("save.sqlite",       "save_command"),
@@ -54,10 +49,6 @@ const CELLS: &[(&str, &str)] = &[
     ("score.10",   "score_candidates/10"),
     ("score.200",  "score_candidates/200"),
     ("score.1000", "score_candidates/1000"),
-
-    // Pipeline vs Rust scoring (same query, MongoDB 5k)
-    ("vs_rust.pipeline", "mongo_pipeline/vs_rust_pipeline_5000"),
-    ("vs_rust.rust",     "mongo_pipeline/vs_rust_rust_scoring_5000"),
 
     // Embedding inference
     ("embed.short",  "embedding_inference/query/short"),
@@ -235,27 +226,29 @@ fn render_block(resolved: &HashMap<&str, Option<f64>>, timestamp: &str, host: &s
     out.push_str(&format!("_Last updated: {timestamp} · {host}_\n\n"));
 
     out.push_str("**Search latency (retrieval + scoring):**\n\n");
-    out.push_str("| Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k | Mongo pipeline 5k |\n");
-    out.push_str("| ------------------------- | --------- | ---------- | ---------- | ---------- | ----------------- |\n");
+    out.push_str("SQLite scores in Rust; MongoDB scores in the in-database aggregation pipeline ");
+    out.push_str("(`$search` + `$vectorSearch` + 3-level Markov, via `mongot`).\n\n");
+    out.push_str("| Operation                 | SQLite 1k | SQLite 10k | SQLite 50k | MongoDB 5k (pipeline) |\n");
+    out.push_str("| ------------------------- | --------- | ---------- | ---------- | --------------------- |\n");
     out.push_str(&format!(
-        "| Single word (`cargo`)     | {} | {} | {} | {} | {} |\n",
+        "| Single word (`cargo`)     | {} | {} | {} | {} |\n",
         c("sqlite.single_word.1k"), c("sqlite.single_word.10k"), c("sqlite.single_word.50k"),
-        c("mongo.single_word"), c("mongo_pipeline.single_word"),
+        c("mongo.single_word"),
     ));
     out.push_str(&format!(
-        "| Multi word (`git commit`) | {} | {} | {} | {} | {} |\n",
+        "| Multi word (`git commit`) | {} | {} | {} | {} |\n",
         c("sqlite.multi_word.1k"), c("sqlite.multi_word.10k"), c("sqlite.multi_word.50k"),
-        c("mongo.multi_word"), c("mongo_pipeline.multi_word"),
+        c("mongo.multi_word"),
     ));
     out.push_str(&format!(
-        "| Empty query               | {} | {} | {} | {} | {} |\n",
+        "| Empty query               | {} | {} | {} | {} |\n",
         c("sqlite.empty.1k"), c("sqlite.empty.10k"), c("sqlite.empty.50k"),
-        c("mongo.empty"), c("mongo_pipeline.empty"),
+        c("mongo.empty"),
     ));
     out.push_str(&format!(
-        "| No-match query            | {} | {} | {} | {} | {} |\n",
+        "| No-match query            | {} | {} | {} | {} |\n",
         c("sqlite.miss.1k"), c("sqlite.miss.10k"), c("sqlite.miss.50k"),
-        c("mongo.miss"), c("mongo_pipeline.miss"),
+        c("mongo.miss"),
     ));
 
     out.push_str("\n**Write operations:**\n\n");
@@ -270,12 +263,6 @@ fn render_block(resolved: &HashMap<&str, Option<f64>>, timestamp: &str, host: &s
     out.push_str(&format!("| 10         | {} |\n", c("score.10")));
     out.push_str(&format!("| 200        | {} |\n", c("score.200")));
     out.push_str(&format!("| 1000       | {} |\n", c("score.1000")));
-
-    out.push_str("\n**Pipeline vs Rust scoring (MongoDB 5k, same query):**\n\n");
-    out.push_str("| Path                                 | Time |\n");
-    out.push_str("| ------------------------------------ | ---- |\n");
-    out.push_str(&format!("| MongoDB pipeline (all scoring in DB) | {} |\n", c("vs_rust.pipeline")));
-    out.push_str(&format!("| MongoDB retrieval + Rust scoring     | {} |\n", c("vs_rust.rust")));
 
     out.push_str("\n**Embedding inference (+ `accelerate` on macOS):**\n\n");
     out.push_str("| Query length                              | Time |\n");

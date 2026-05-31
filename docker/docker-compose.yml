@@ -1,0 +1,84 @@
+# Local MongoDB 8.2 Community + Search (mongot) for the command-rec MongoDB
+# backend. The MongoDB scoring path uses $search + $vectorSearch, which require
+# the mongot Search component (public preview in Community 8.2, Linux-only —
+# runs here via Docker on any host, including macOS).
+#
+#   docker compose -f docker/docker-compose.yml up -d
+#
+# Then point the daemon/demo at:  mongodb://localhost:27017/?directConnection=true
+# (directConnection avoids discovering the in-container replica-set member name.)
+services:
+  mongod:
+    image: mongodb/mongodb-community-server:8.2.0-ubi9
+    container_name: cmdrec-mongod
+    command: mongod --config /etc/mongod.conf --replSet rs0
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongod_data:/data/db
+      - ./mongod.conf:/etc/mongod.conf:ro
+    networks: [cmdrec-search]
+    healthcheck:
+      test: mongosh --quiet --eval "db.adminCommand('ping')" || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # One-shot: initiate the single-node replica set + create the mongot user.
+  mongod-setup:
+    image: mongodb/mongodb-community-server:8.2.0-ubi9
+    container_name: cmdrec-mongod-setup
+    depends_on:
+      mongod:
+        condition: service_healthy
+    command: bash /setup-replica-set.sh
+    volumes:
+      - ./setup-replica-set.sh:/setup-replica-set.sh:ro
+    networks: [cmdrec-search]
+    restart: "no"
+
+  mongot:
+    image: mongodb/mongodb-community-search:0.53.1
+    container_name: cmdrec-mongot
+    environment:
+      - JAVA_TOOL_OPTIONS="-XX:UseSVE=0"
+    volumes:
+      - mongot_data:/data/mongot
+      - ./mongot.conf:/mongot-community/config.default.yml:ro
+      - ./pwfile:/mongot-community/pwfile:ro
+    depends_on:
+      mongod:
+        condition: service_healthy
+      mongod-setup:
+        condition: service_completed_successfully
+    ports:
+      - "27028:27028"
+      - "9946:9946"
+    networks: [cmdrec-search]
+
+  # One-shot: ensure the `commands` collection + both search indexes exist.
+  # Retries until mongot is ready to accept index management.
+  index-setup:
+    image: mongodb/mongodb-community-server:8.2.0-ubi9
+    container_name: cmdrec-index-setup
+    depends_on:
+      mongod:
+        condition: service_healthy
+      mongod-setup:
+        condition: service_completed_successfully
+      mongot:
+        condition: service_started
+    command: bash /create-indexes.sh
+    volumes:
+      - ./create-indexes.sh:/create-indexes.sh:ro
+    networks: [cmdrec-search]
+    restart: "no"
+
+volumes:
+  mongod_data:
+  mongot_data:
+
+networks:
+  cmdrec-search:
+    name: cmdrec-search
