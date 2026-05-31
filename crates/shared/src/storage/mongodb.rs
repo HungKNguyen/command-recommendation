@@ -209,6 +209,7 @@ impl HistoryStore for MongoDbStore {
             current_repo: query.repo.clone(),
             current_cwd: query.cwd.clone().unwrap_or_default(),
             previous_command: query.previous_command.clone(),
+            prefix_only: query.prefix_only,
             now: chrono::Utc::now(),
             weights: weights.clone(),
             limit: query.limit,

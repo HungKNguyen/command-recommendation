@@ -25,6 +25,10 @@ pub struct PipelineContext {
     pub current_repo: Option<String>,
     pub current_cwd: String,
     pub previous_command: Option<String>,
+    /// Ghost-text mode: retrieve only commands that START WITH `query` (inline
+    /// completion), mirroring the SQLite `LIKE 'query%'` prefix path. When set,
+    /// retrieval is an anchored-regex scan instead of `$search`.
+    pub prefix_only: bool,
     pub now: DateTime<Utc>,
     pub weights: ScoringWeights,
     pub limit: usize,
@@ -372,6 +376,20 @@ fn build_scoring_stages(ctx: &PipelineContext) -> Vec<Document> {
     stages
 }
 
+/// Escape PCRE metacharacters so a user-typed prefix is matched literally by a
+/// MongoDB `$regex`. Without this, a prefix like `git (` or `a.b` would be
+/// interpreted as a regular expression.
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if matches!(c, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A `$unionWith` stage that seeds the candidate pool with the Markov successors
 /// of `prev_cmd`, hydrated from the `commands` collection into the standard
 /// candidate shape (`command, cwd, repo, timestamp, exit_code, session_id,
@@ -591,11 +609,61 @@ impl MongoDbStore {
         stages
     }
 
+    /// Build the prefix (ghost-text) pipeline: retrieve only commands that START
+    /// WITH `query` via an anchored, case-insensitive `$regex` `$match` — the
+    /// MongoDB equivalent of SQLite's `command LIKE 'query%'`. No `$search` or
+    /// vector branch (mirrors SQLite skipping FTS5/embeddings in prefix mode), so
+    /// this path does not require `mongot`. Markov successors are still seeded
+    /// (a predicted next command that also starts with the prefix should surface),
+    /// but a post-union prefix `$match` guarantees every candidate matches.
+    fn build_prefix_pipeline(ctx: &PipelineContext) -> Vec<Document> {
+        let anchored = format!("^{}", regex_escape(&ctx.query));
+
+        let mut stages = vec![
+            doc! { "$match": { "command": { "$regex": &anchored, "$options": "i" } } },
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$sum": 1_i64 },
+            } },
+            doc! { "$sort": { "timestamp": -1 } },
+            doc! { "$limit": ctx.candidate_pool_size as i64 },
+        ];
+
+        if let Some(ref prev_cmd) = ctx.previous_command {
+            stages.push(markov_seed_union(prev_cmd));
+            stages.push(doc! { "$group": {
+                "_id": "$command",
+                "command": { "$first": "$command" },
+                "cwd": { "$first": "$cwd" },
+                "repo": { "$first": "$repo" },
+                "timestamp": { "$first": "$timestamp" },
+                "exit_code": { "$first": "$exit_code" },
+                "session_id": { "$first": "$session_id" },
+                "frequency": { "$max": "$frequency" },
+            } });
+            // Guard: a Markov-seeded successor must also satisfy the typed prefix.
+            stages.push(doc! { "$match": { "command": { "$regex": &anchored, "$options": "i" } } });
+        }
+
+        stages.extend(build_scoring_stages(ctx));
+        stages
+    }
+
     /// Choose and build the right pipeline for `ctx`, embedding the query for the
     /// vector branch when an embedder is available.
     fn build_pipeline_for(&self, ctx: &PipelineContext) -> Vec<Document> {
         if ctx.query.trim().is_empty() {
             Self::build_recent_pipeline(ctx)
+        } else if ctx.prefix_only {
+            // Ghost-text inline completion: prefix match only, no $search/vectors.
+            Self::build_prefix_pipeline(ctx)
         } else {
             let qvec = self.embed_query(&ctx.query);
             Self::build_text_pipeline(ctx, qvec.as_deref())
@@ -655,6 +723,7 @@ mod construction_tests {
             current_repo: Some("/repo".to_string()),
             current_cwd: "/repo/src".to_string(),
             previous_command: prev.map(String::from),
+            prefix_only: false,
             now: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap(),
             weights: ScoringWeights::default(),
             limit: 10,
@@ -706,6 +775,35 @@ mod construction_tests {
         // Without one, the empty-query path is a plain recent scan — no union.
         let no_prev = dump(&MongoDbStore::build_recent_pipeline(&ctx("", None)));
         assert!(!no_prev.contains("$unionWith"), "no Markov seed without a previous command");
+    }
+
+    #[test]
+    fn prefix_pipeline_filters_to_anchored_regex_no_search() {
+        let stages = MongoDbStore::build_prefix_pipeline(&ctx("git c", None));
+        let s = dump(&stages);
+        assert!(!s.contains("$search"), "prefix path must not use $search (mongot)");
+        assert!(!s.contains("$vectorSearch"), "prefix path has no vector branch");
+        assert!(s.contains("$regex"), "prefix path retrieves via $regex");
+        assert!(s.contains("^git c"), "regex must be anchored to the typed prefix");
+    }
+
+    #[test]
+    fn prefix_pipeline_escapes_regex_metacharacters() {
+        // A prefix containing regex metacharacters must be matched literally.
+        assert_eq!(regex_escape("git (a."), r"git \(a\.");
+        assert_eq!(regex_escape("a|b*c+"), r"a\|b\*c\+");
+        assert_eq!(regex_escape("plain text"), "plain text");
+    }
+
+    #[test]
+    fn prefix_pipeline_guards_markov_seed_with_prefix() {
+        // With a previous command the Markov seed runs, but a trailing prefix
+        // $match must follow it so seeded successors still satisfy the prefix.
+        let stages = MongoDbStore::build_prefix_pipeline(&ctx("git c", Some("git add .")));
+        let s = dump(&stages);
+        assert!(s.contains("transitions"), "prefix path still seeds Markov successors");
+        // The anchored regex appears at least twice: initial retrieval + post-seed guard.
+        assert!(s.matches("^git c").count() >= 2, "Markov seed must be guarded by the prefix match");
     }
 
     #[test]
@@ -788,6 +886,7 @@ mod integration_tests {
             current_repo: Some("/repo".to_string()),
             current_cwd: "/repo".to_string(),
             previous_command: previous_command.map(String::from),
+            prefix_only: false,
             now: Utc::now(),
             weights: ScoringWeights::default(),
             limit: 10,
@@ -873,6 +972,40 @@ mod integration_tests {
         let diff = results.iter().find(|r| r.command == "git diff").expect("git diff in results");
         let markov = diff.breakdown.get("markov").copied().unwrap_or(0.0);
         assert!(markov > 0.0, "expected positive markov score for transition target, got {markov} (breakdown: {:?})", diff.breakdown);
+
+        drop_db(&store).await;
+    }
+
+    /// Ghost-text prefix mode must return ONLY commands that start with the typed
+    /// prefix (parity with SQLite's `LIKE 'prefix%'`). Runs on plain mongod — the
+    /// prefix path uses `$regex`, not `$search`, so no `mongot` is required.
+    #[tokio::test]
+    async fn pipeline_prefix_returns_only_prefix_matches() {
+        let store = match connect_and_clean().await {
+            Some(s) => s,
+            None => { eprintln!("skipping: TEST_MONGODB not set"); return; }
+        };
+
+        store.save_command(&make_cmd("git commit", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("git checkout main", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("git push", "/repo", "/repo")).await.unwrap();
+        store.save_command(&make_cmd("docker ps", "/repo", "/repo")).await.unwrap();
+
+        let mut ctx = make_ctx("git c", None);
+        ctx.prefix_only = true;
+
+        let results = store.pipeline_search(&ctx).await.unwrap();
+        let cmds: Vec<&str> = results.iter().map(|r| r.command.as_str()).collect();
+
+        assert!(cmds.contains(&"git commit"), "expected 'git commit', got {cmds:?}");
+        assert!(cmds.contains(&"git checkout main"), "expected 'git checkout main', got {cmds:?}");
+        // Everything returned must start with the prefix — no $search-style token matches.
+        assert!(
+            results.iter().all(|r| r.command.starts_with("git c")),
+            "prefix mode leaked non-prefix commands: {cmds:?}"
+        );
+        assert!(!cmds.contains(&"git push"), "'git push' does not start with 'git c'");
+        assert!(!cmds.contains(&"docker ps"), "'docker ps' does not start with 'git c'");
 
         drop_db(&store).await;
     }

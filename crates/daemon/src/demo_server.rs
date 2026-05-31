@@ -492,6 +492,7 @@ async fn handle_pipeline_search(
         current_repo: params.repo.clone(),
         current_cwd: params.cwd.clone().unwrap_or_default(),
         previous_command: params.previous_command.clone(),
+        prefix_only: params.mode == Mode::GhostText,
         now: chrono::Utc::now(),
         weights: weights.clone(),
         limit: params.limit,
