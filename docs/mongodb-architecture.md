@@ -334,7 +334,7 @@ The text branch retrieves via Atlas-style `$search` (mongot), groups by command 
 { "$limit": 200 },   // candidate_pool_size
 ```
 
-When `neural-embeddings` is on, a `$unionWith` adds a **vector branch** whose sub-pipeline *starts with* `$vectorSearch` (a required first stage), then a post-union `$group` merges the two branches by command (max `text_score` / `embedding_similarity` / `frequency`):
+When `neural-embeddings` is on, a `$unionWith` adds a **vector branch** whose sub-pipeline _starts with_ `$vectorSearch` (a required first stage), then a post-union `$group` merges the two branches by command (max `text_score` / `embedding_similarity` / `frequency`):
 
 ```javascript
 { "$unionWith": { "coll": "commands", "pipeline": [
@@ -572,16 +572,16 @@ Both compute the full weighted score (six signals + recency multiplier + 3-level
 
 ## Summary of MongoDB Features Used
 
-| MongoDB Feature                         | Usage in command-rec                                                                               |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| **$search (mongot)**                    | Full-text retrieval (the text branch of the hybrid pipeline)                                       |
-| **$vectorSearch (mongot)**              | Semantic retrieval — find commands by intent ("start containers" → `docker compose up`)            |
-| **$unionWith**                          | Merge the `$search` and `$vectorSearch` branches into one hybrid candidate set                     |
-| **$lookup**                             | Cross-collection join for collaborative filtering (Markov transitions, 3-level cwd→repo→global)    |
-| **$group + $sum**                       | Frequency counting and command deduplication                                                       |
-| **$setWindowFields**                    | Frequency normalization across the candidate set                                                   |
-| **$exp / $max**                         | Recency decay multiplier with a floor                                                              |
-| **$split + $filter + $indexOfCP**       | Word-level fuzzy text matching entirely in aggregation                                             |
-| **$addFields**                          | Computing all scoring signals in a single pipeline pass                                            |
-| **Upsert ($inc + $set + $setOnInsert)** | Atomic transition count + `last_seen` updates                                                      |
-| **Unique compound index**               | Deduplication of transition records                                                                |
+| MongoDB Feature                           | Usage in command-rec                                                                            |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `$search` (mongot)                        | Full-text retrieval (the text branch of the hybrid pipeline)                                    |
+| `$vectorSearch` (mongot)                  | Semantic retrieval — find commands by intent ("start containers" → `docker compose up`)         |
+| `$unionWith`                              | Merge the `$search` and `$vectorSearch` branches into one hybrid candidate set                  |
+| `$lookup`                                 | Cross-collection join for collaborative filtering (Markov transitions, 3-level cwd→repo→global) |
+| `$group` + `$sum`                         | Frequency counting and command deduplication                                                    |
+| `$setWindowFields`                        | Frequency normalization across the candidate set                                                |
+| `$exp` / `$max`                           | Recency decay multiplier with a floor                                                           |
+| `$split` + `$filter` + `$indexOfCP`       | Word-level fuzzy text matching entirely in aggregation                                          |
+| `$addFields`                              | Computing all scoring signals in a single pipeline pass                                         |
+| Upsert (`$inc` + `$set` + `$setOnInsert`) | Atomic transition count + `last_seen` updates                                                   |
+| Unique compound index                     | Deduplication of transition records                                                             |
