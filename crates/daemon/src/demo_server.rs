@@ -76,6 +76,17 @@ struct SearchParams {
     limit: usize,
     #[serde(default)]
     mode: Mode,
+    // Live weight overrides from the demo's sliders. The SQLite path re-scores
+    // cached candidates via /api/rescore, but the MongoDB pipeline has no cached
+    // pool — so the pipeline search reads these directly and re-runs in-DB.
+    repo_weight: Option<f64>,
+    cwd_weight: Option<f64>,
+    frequency_weight: Option<f64>,
+    fuzzy_match_weight: Option<f64>,
+    markov_weight: Option<f64>,
+    embedding_weight: Option<f64>,
+    recency_half_life_hours: Option<f64>,
+    recency_floor: Option<f64>,
 }
 
 fn default_limit() -> usize {
@@ -446,6 +457,7 @@ struct PipelineSearchResponse {
     scored_results: Vec<ScoredResult>,
     pipeline_json: String,
     weights_used: WeightsInfo,
+    config_default_weights: WeightsInfo,
     timing_ms: f64,
 }
 
@@ -458,7 +470,18 @@ async fn handle_pipeline_search(
     let mongo = state.mongo_store.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let start = Instant::now();
 
-    let weights = live_weights_for(&state, params.mode).await;
+    // Start from the mode's live weights, then apply any slider overrides from
+    // the query string. The pipeline re-runs in-DB with these (no cached pool).
+    let mut weights = live_weights_for(&state, params.mode).await;
+    if let Some(v) = params.repo_weight { weights.repo_weight = v; }
+    if let Some(v) = params.cwd_weight { weights.cwd_weight = v; }
+    if let Some(v) = params.frequency_weight { weights.frequency_weight = v; }
+    if let Some(v) = params.fuzzy_match_weight { weights.fuzzy_match_weight = v; }
+    if let Some(v) = params.markov_weight { weights.markov_weight = v; }
+    if let Some(v) = params.embedding_weight { weights.embedding_weight = v; }
+    if let Some(v) = params.recency_half_life_hours { weights.recency_half_life_hours = v; }
+    if let Some(v) = params.recency_floor { weights.recency_floor = v; }
+
     let effective_query = if params.mode == Mode::PredictNext {
         String::new()
     } else {
@@ -506,6 +529,7 @@ async fn handle_pipeline_search(
         scored_results,
         pipeline_json,
         weights_used: WeightsInfo::from(&weights),
+        config_default_weights: WeightsInfo::from(config_weights_for(&state.config, params.mode)),
         timing_ms: (elapsed * 100.0).round() / 100.0,
     }))
 }

@@ -279,8 +279,32 @@ async fn query_daemon_status(
     }
 }
 
+/// Build the sentence embedder for CLI store construction, mirroring the daemon
+/// (`daemon.rs`). With `neural-embeddings` enabled, imported commands get a fresh
+/// embedding on save, so vector/semantic search works on migrated history too —
+/// not just commands captured later by the running daemon. With the feature off,
+/// returns `None` and no vectors are written.
+fn build_import_embedder() -> Option<std::sync::Arc<dyn command_rec_shared::Embedder>> {
+    #[cfg(feature = "neural-embeddings")]
+    {
+        eprintln!("Loading neural embedder for import (model load takes 1-3s)...");
+        match command_rec_shared::SentenceEmbedder::new() {
+            Ok(e) => Some(std::sync::Arc::new(e)),
+            Err(e) => {
+                eprintln!("Warning: embedder init failed, importing without embeddings: {e}");
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "neural-embeddings"))]
+    {
+        None
+    }
+}
+
 fn handle_import_from_sqlite(config: &Config, source_path: &Path) {
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    let embedder = build_import_embedder();
 
     let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
         BackendChoice::Sqlite => {
@@ -296,7 +320,7 @@ fn handle_import_from_sqlite(config: &Config, source_path: &Path) {
                     }
                 }
             }
-            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, None) {
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, embedder.clone()) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
                     eprintln!("Failed to open SQLite database: {e}");
@@ -312,7 +336,7 @@ fn handle_import_from_sqlite(config: &Config, source_path: &Path) {
             match rt.block_on(command_rec_shared::MongoDbStore::connect(
                 conn_str,
                 &config.mongodb_database_name,
-                None,
+                embedder.clone(),
             )) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
@@ -403,11 +427,14 @@ fn handle_import(config: &Config, shell_arg: ShellArg) {
     use std::fs::File;
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    let embedder = build_import_embedder();
 
-    // Create store (no embedder needed for import)
+    // Create store. The embedder lets `save_command` compute a vector per
+    // imported command (when `neural-embeddings` is on), so semantic search
+    // covers shell-history imports too.
     let store: Box<dyn command_rec_shared::HistoryStore> = match config.backend {
         BackendChoice::Sqlite => {
-            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, None) {
+            match command_rec_shared::SqliteStore::open(&config.sqlite_db_path, embedder.clone()) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
                     eprintln!("Failed to open SQLite database: {e}");
@@ -420,7 +447,7 @@ fn handle_import(config: &Config, shell_arg: ShellArg) {
                 .mongodb_connection_string
                 .as_deref()
                 .unwrap_or("mongodb://localhost:27017");
-            match rt.block_on(command_rec_shared::MongoDbStore::connect(conn_str, &config.mongodb_database_name, None)) {
+            match rt.block_on(command_rec_shared::MongoDbStore::connect(conn_str, &config.mongodb_database_name, embedder.clone())) {
                 Ok(s) => Box::new(s),
                 Err(e) => {
                     eprintln!("Failed to connect to MongoDB: {e}");

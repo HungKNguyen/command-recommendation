@@ -80,14 +80,6 @@
     <label for="prev">Previous Command</label>
     <input type="text" id="prev" placeholder="git add .">
 
-    <div class="section-title" id="pipeline-toggle-section" style="display:none;">Scoring Mode</div>
-    <div id="pipeline-toggle-wrap" style="display:none; margin-bottom:12px;">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;">
-        <input type="checkbox" id="pipeline-toggle">
-        <span id="pipeline-label">Rust scoring</span>
-      </label>
-    </div>
-
     <div class="section-title">Scoring Weights</div>
     <div id="sliders"></div>
     <button id="reset-btn" style="margin-top:8px;">Reset to <span id="reset-mode-label">search</span> defaults</button>
@@ -139,8 +131,9 @@ const WEIGHT_DEFS = [
 let defaultWeights = {};
 let debounceTimer = null;
 let rescoreTimer = null;
-let pipelineAvailable = false;
-let pipelineMode = false;
+// Scoring path is determined by the backend, not a user toggle:
+// SQLite → Rust scoring (/api/search); MongoDB → in-DB pipeline (/api/search-pipeline).
+let usePipeline = false;
 let currentMode = 'search_overlay';
 const MODE_LABELS = { search_overlay: 'search', ghost_text: 'ghost text', predict_next: 'predict next' };
 
@@ -186,12 +179,6 @@ document.querySelectorAll('#mode-row button').forEach(btn => {
   });
 });
 
-// Pipeline toggle
-document.getElementById('pipeline-toggle').addEventListener('change', e => {
-  pipelineMode = e.target.checked;
-  document.getElementById('pipeline-label').textContent = pipelineMode ? 'MongoDB pipeline scoring' : 'Rust scoring';
-  doSearch();
-});
 
 // Search on input
 ['q','repo','cwd','prev'].forEach(id => {
@@ -273,8 +260,15 @@ async function doSearch() {
   params.set('mode', currentMode);
 
   try {
-    if (pipelineMode) {
-      // MongoDB pipeline scoring mode
+    if (usePipeline) {
+      // MongoDB backend → in-database pipeline. No cached candidate pool, so the
+      // pipeline re-runs with the live weights. Only send sliders the user has
+      // actually moved — untouched ones fall back to the mode's profile defaults
+      // (otherwise first-load/mode-switch sliders sitting at 0 would override them).
+      WEIGHT_DEFS.forEach(w => {
+        const slider = document.getElementById(`w-${w.key}`);
+        if (slider.dataset.touched) params.set(w.key, slider.value);
+      });
       const resp = await fetch('/api/search-pipeline?' + params);
       const data = await resp.json();
 
@@ -282,11 +276,22 @@ async function doSearch() {
       document.getElementById('cand-count').textContent = '--';
       document.getElementById('res-count').textContent = data.scored_results.length;
 
+      // Reset button restores config defaults; untouched sliders track the profile.
+      defaultWeights = data.config_default_weights || data.weights_used;
+      WEIGHT_DEFS.forEach(w => {
+        const slider = document.getElementById(`w-${w.key}`);
+        if (!slider.dataset.touched) {
+          slider.value = data.weights_used[w.key];
+          document.getElementById(`v-${w.key}`).textContent =
+            parseFloat(data.weights_used[w.key]).toFixed(w.step < 1 ? 1 : 0);
+        }
+      });
+
       renderResults(data.scored_results, data.weights_used);
       document.getElementById('db-query-pre').textContent = data.pipeline_json;
-      document.getElementById('raw-body').innerHTML = '<tr><td colspan="4" style="color:#475569">Raw candidates not available in pipeline mode — scoring happens inside MongoDB</td></tr>';
+      document.getElementById('raw-body').innerHTML = '<tr><td colspan="4" style="color:#475569">Raw candidates not available on the MongoDB backend — scoring happens inside the database</td></tr>';
     } else {
-      // Rust scoring mode (default)
+      // SQLite backend → Rust scoring (default)
       const resp = await fetch('/api/search?' + params);
       const data = await resp.json();
 
@@ -319,6 +324,10 @@ async function doSearch() {
 }
 
 async function doRescore() {
+  // MongoDB has no cached candidate pool — re-run the pipeline with the new
+  // weights instead of the SQLite re-score fast-path.
+  if (usePipeline) { doSearch(); return; }
+
   const params = new URLSearchParams();
   params.set('limit', '20');
   params.set('mode', currentMode);
@@ -356,11 +365,8 @@ document.querySelectorAll('#sliders input[type="range"]').forEach(el => {
     const repoEl = document.getElementById('repo');
     if (!cwdEl.value && data.cwd) cwdEl.value = data.cwd;
     if (!repoEl.value && data.repo) repoEl.value = data.repo;
-    if (data.pipeline_available) {
-      pipelineAvailable = true;
-      document.getElementById('pipeline-toggle-section').style.display = '';
-      document.getElementById('pipeline-toggle-wrap').style.display = '';
-    }
+    // Auto-route by backend: MongoDB scores in the pipeline, SQLite in Rust.
+    usePipeline = !!data.pipeline_available;
   } catch(e) {
     document.getElementById('backend-label').textContent = 'disconnected';
   }
